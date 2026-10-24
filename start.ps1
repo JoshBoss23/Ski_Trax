@@ -12,15 +12,15 @@ if ($RebuildData -or !(Test-Path (Join-Path $repoRoot "public\data\preloaded-tra
   & (Join-Path $repoRoot "scripts\build-tracks-data.ps1")
 }
 
-$localIps = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch 'Loopback' -and $_.IPAddress -notmatch '^169\.254\.' }).IPAddress
+$localIps = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceAlias -notmatch 'Loopback' -and $_.IPAddress -notmatch '^169\.254\.' }).IPAddress
 $primaryIp = if ($localIps) { $localIps[0] } else { "127.0.0.1" }
 
 if ($Lan) {
   $hasPython = [bool](Get-Command python -ErrorAction SilentlyContinue)
   Write-Host "==========================================================" -ForegroundColor Green
-  Write-Host " Ski Trax GPS Explorer — LAN Sharing Mode" -ForegroundColor Green
+  Write-Host " Ski Trax GPS Explorer - LAN Sharing Mode" -ForegroundColor Green
   Write-Host "   Local URL:    http://localhost:$Port/" -ForegroundColor Cyan
-  Write-Host "   Network URL:  http://${primaryIp}:$Port/ (Use this on your other PC)" -ForegroundColor Yellow
+  Write-Host "   Network URL:  http://${primaryIp}:$Port/ (Use this on other PC)" -ForegroundColor Yellow
   Write-Host " Press Ctrl+C to stop the server." -ForegroundColor Gray
   Write-Host "==========================================================" -ForegroundColor Green
 

@@ -24,6 +24,26 @@ export type MapLayerId =
  */
 export type CompactPoint = [number, number, number, number, number, number];
 
+export interface SkiTrackUnfilteredData {
+  center: [number, number];
+  bounds: [[number, number], [number, number]];
+  durationSec: number;
+  movingTimeSec: number;
+  totalDistanceKm: number;
+  skiDistanceKm: number;
+  topSpeedKmh: number;
+  rawTopSpeedKmh: number;
+  avgSpeedKmh: number;
+  maxAltitudeM: number;
+  minAltitudeM: number;
+  verticalDropM: number;
+  totalAscentM: number;
+  runCount: number;
+  rawPointCount: number;
+  topSpeedPoint: [number, number, number];
+  points: CompactPoint[];
+}
+
 export interface SkiTrackDataset {
   id: string;
   fileName: string;
@@ -56,6 +76,18 @@ export interface SkiTrackDataset {
   rawPointCount: number;
   topSpeedPoint: [number, number, number];
   points: CompactPoint[];
+  filteredPointsRemoved?: number;
+  unfiltered?: SkiTrackUnfilteredData;
+}
+
+export function getEffectiveTrack(track: SkiTrackDataset, useUnfiltered: boolean): SkiTrackDataset {
+  if (!useUnfiltered || !track.unfiltered) {
+    return track;
+  }
+  return {
+    ...track,
+    ...track.unfiltered,
+  };
 }
 
 export interface ResortCluster {
