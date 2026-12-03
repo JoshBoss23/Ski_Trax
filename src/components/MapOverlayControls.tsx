@@ -7,6 +7,7 @@ import {
 } from '../types/gpx';
 import { SESSION_PALETTE } from '../utils/resorts';
 import { PovCameraMode } from '../utils/povReplay';
+import { AlpineLightingPresetId } from '../utils/alpineSceneBuilder';
 
 interface MapOverlayControlsProps {
   mapViewMode: MapViewMode;
@@ -27,6 +28,10 @@ interface MapOverlayControlsProps {
   cameraMode?: PovCameraMode;
   canStartPov?: boolean;
   onStartPovReplay?: () => void;
+  alpineLighting?: AlpineLightingPresetId;
+  onChangeAlpineLighting?: (preset: AlpineLightingPresetId) => void;
+  showFlurries?: boolean;
+  onToggleFlurries?: () => void;
 }
 
 export const MapOverlayControls: React.FC<MapOverlayControlsProps> = ({
@@ -47,8 +52,15 @@ export const MapOverlayControls: React.FC<MapOverlayControlsProps> = ({
   onSetCameraPreset,
   cameraMode = 'free',
   canStartPov = false,
-  onStartPovReplay
+  onStartPovReplay,
+  alpineLighting = 'tactical',
+  onChangeAlpineLighting,
+  showFlurries = true,
+  onToggleFlurries
 }) => {
+  const isAlpine = mapViewMode === 'alpine';
+  const is3D = mapViewMode === '3d' || mapViewMode === 'alpine';
+
   return (
     <>
       <div className="map-overlay-top-left">
@@ -63,9 +75,16 @@ export const MapOverlayControls: React.FC<MapOverlayControlsProps> = ({
           <button
             className={`pill-btn ${mapViewMode === '3d' ? 'active' : ''}`}
             onClick={() => onChangeMapViewMode('3d')}
-            title="Interactive 3D Mountain Terrain (MapLibre GL + DEM Elevation)"
+            title="Interactive 3D Satellite Terrain (MapLibre GL + DEM Elevation)"
           >
-            3D Terrain
+            3D Satellite
+          </button>
+          <button
+            className={`pill-btn ${mapViewMode === 'alpine' ? 'active' : ''}`}
+            onClick={() => onChangeMapViewMode('alpine')}
+            title="Realistic Three.js Tactical Alpine 3D (Snow, Conifers, Chairlifts & POV)"
+          >
+            3D Alpine
           </button>
         </div>
 
@@ -122,43 +141,77 @@ export const MapOverlayControls: React.FC<MapOverlayControlsProps> = ({
       </div>
 
       <div className="map-overlay-top-right">
-        <div className="map-control-pill">
-          <span className="control-label">BASE MAP:</span>
-          <button
-            className={`pill-btn ${mapLayer === 'satellite-hybrid' ? 'active' : ''}`}
-            onClick={() => onChangeMapLayer('satellite-hybrid')}
-          >
-            Satellite
-          </button>
-          <button
-            className={`pill-btn ${mapLayer === 'topo-terrain' ? 'active' : ''}`}
-            onClick={() => onChangeMapLayer('topo-terrain')}
-          >
-            Topo
-          </button>
-          <button
-            className={`pill-btn ${mapLayer === 'light-piste' ? 'active' : ''}`}
-            onClick={() => onChangeMapLayer('light-piste')}
-          >
-            Clean
-          </button>
-          <button
-            className={`pill-btn ${mapLayer === 'dark-alpine' ? 'active' : ''}`}
-            onClick={() => onChangeMapLayer('dark-alpine')}
-          >
-            Dark
-          </button>
-        </div>
+        {isAlpine && onChangeAlpineLighting && (
+          <div className="map-control-pill">
+            <span className="control-label">STYLE:</span>
+            <button
+              className={`pill-btn ${alpineLighting === 'tactical' ? 'active' : ''}`}
+              onClick={() => onChangeAlpineLighting('tactical')}
+              title="Crisp Tactical Winter Sun + Topo Contours"
+            >
+              Tactical
+            </button>
+            <button
+              className={`pill-btn ${alpineLighting === 'tac-gold' ? 'active' : ''}`}
+              onClick={() => onChangeAlpineLighting('tac-gold')}
+              title="Golden Hour Alpenglow + Tactical Contours"
+            >
+              Tac-Gold
+            </button>
+          </div>
+        )}
 
-        <button
-          className={`map-toggle-chip ${showPisteOverlay ? 'active-piste' : ''}`}
-          onClick={onTogglePisteOverlay}
-          title="Overlay OpenSnowMap official ski trail difficulties and chairlift lines"
-        >
-          Ski Trails: {showPisteOverlay ? 'ON' : 'OFF'}
-        </button>
+        {isAlpine && onToggleFlurries && (
+          <button
+            className={`map-toggle-chip ${showFlurries ? 'active-piste' : ''}`}
+            onClick={onToggleFlurries}
+            title="Toggle snow flurries"
+          >
+            Flurries: {showFlurries ? 'ON' : 'OFF'}
+          </button>
+        )}
 
-        {mapViewMode === '3d' && onChangeTerrainExaggeration && onSetCameraPreset && (
+        {!isAlpine && (
+          <>
+            <div className="map-control-pill">
+              <span className="control-label">BASE MAP:</span>
+              <button
+                className={`pill-btn ${mapLayer === 'satellite-hybrid' ? 'active' : ''}`}
+                onClick={() => onChangeMapLayer('satellite-hybrid')}
+              >
+                Satellite
+              </button>
+              <button
+                className={`pill-btn ${mapLayer === 'topo-terrain' ? 'active' : ''}`}
+                onClick={() => onChangeMapLayer('topo-terrain')}
+              >
+                Topo
+              </button>
+              <button
+                className={`pill-btn ${mapLayer === 'light-piste' ? 'active' : ''}`}
+                onClick={() => onChangeMapLayer('light-piste')}
+              >
+                Clean
+              </button>
+              <button
+                className={`pill-btn ${mapLayer === 'dark-alpine' ? 'active' : ''}`}
+                onClick={() => onChangeMapLayer('dark-alpine')}
+              >
+                Dark
+              </button>
+            </div>
+
+            <button
+              className={`map-toggle-chip ${showPisteOverlay ? 'active-piste' : ''}`}
+              onClick={onTogglePisteOverlay}
+              title="Overlay OpenSnowMap official ski trail difficulties and chairlift lines"
+            >
+              Ski Trails: {showPisteOverlay ? 'ON' : 'OFF'}
+            </button>
+          </>
+        )}
+
+        {is3D && onChangeTerrainExaggeration && onSetCameraPreset && (
           <div className="map-control-pill">
             <span className="control-label">3D:</span>
             {[1.0, 1.35, 1.8].map((ex) => (

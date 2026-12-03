@@ -1,6 +1,6 @@
 export type UnitSystem = 'imperial' | 'metric';
 
-export type MapViewMode = '2d' | '3d';
+export type MapViewMode = '2d' | '3d' | 'alpine';
 
 export type ColorMode =
   | 'speed-whistler'
@@ -34,6 +34,23 @@ export interface ResortPisteWay {
   isArea: boolean;
   bounds: [[number, number], [number, number]];
   coords: [number, number][];
+}
+
+export interface ResortLiftWay {
+  name: string;
+  type: string;
+  coords: [number, number][];
+}
+
+export interface ResortBuildingPoly {
+  coords: [number, number][];
+  heightM: number;
+}
+
+export interface ResortInfraData {
+  resortId: string;
+  lifts: ResortLiftWay[];
+  buildings: ResortBuildingPoly[];
 }
 
 /**

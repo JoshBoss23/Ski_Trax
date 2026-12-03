@@ -17,6 +17,7 @@ import { HeaderBar } from './components/HeaderBar';
 import { FilterSidebar } from './components/FilterSidebar';
 import { MapCanvas } from './components/MapCanvas';
 import { Map3DCanvas } from './components/Map3DCanvas';
+import { Alpine3DCanvas } from './components/Alpine3DCanvas';
 import { ElevationProfile } from './components/ElevationProfile';
 import { ReferenceGalleryModal } from './components/ReferenceGalleryModal';
 import { AnalyticsModal } from './components/AnalyticsModal';
@@ -58,7 +59,7 @@ export const App: React.FC = () => {
   const [selectedRunNumber, setSelectedRunNumber] = useState<number | null>(null);
 
   const [mapViewMode, setMapViewMode] = useState<MapViewMode>(() =>
-    readStoredPref('skitrax.viewMode', '2d', ['2d', '3d'] as const)
+    readStoredPref('skitrax.viewMode', '2d', ['2d', '3d', 'alpine'] as const)
   );
   const [colorMode, setColorMode] = useState<ColorMode>(() =>
     readStoredPref(
@@ -356,6 +357,27 @@ export const App: React.FC = () => {
     [selectedRunNumber, playback]
   );
 
+  const handleChangeMapViewMode = useCallback(
+    (mode: MapViewMode) => {
+      setMapViewMode(mode);
+      if (mode === 'alpine' && !selectedResortId && clusters.length > 0) {
+        const hunter = clusters.find((c) => c.resortId === 'hunter');
+        setSelectedResortId(hunter ? hunter.resortId : clusters[0].resortId);
+        setSelectedTrackId(null);
+        setSelectedRunNumber(null);
+      }
+    },
+    [selectedResortId, clusters]
+  );
+
+  // If persisted viewMode starts as 'alpine' with no resort selected, default to Hunter once loaded
+  useEffect(() => {
+    if (mapViewMode === 'alpine' && !selectedResortId && clusters.length > 0) {
+      const hunter = clusters.find((c) => c.resortId === 'hunter');
+      setSelectedResortId(hunter ? hunter.resortId : clusters[0].resortId);
+    }
+  }, [mapViewMode, selectedResortId, clusters]);
+
   const effectiveHoveredPoint = hoveredPoint ?? playback.playbackFrame?.compactPoint ?? null;
 
   const sharedMapProps = {
@@ -367,7 +389,7 @@ export const App: React.FC = () => {
     onSelectResort: handleSelectResort,
     onSelectTrack: handleSelectTrack,
     mapViewMode,
-    onChangeMapViewMode: setMapViewMode,
+    onChangeMapViewMode: handleChangeMapViewMode,
     colorMode,
     onChangeColorMode: setColorMode,
     mapLayer,
@@ -448,7 +470,9 @@ export const App: React.FC = () => {
           />
 
           <div className="map-and-drawer-column">
-            {mapViewMode === '3d' ? (
+            {mapViewMode === 'alpine' ? (
+              <Alpine3DCanvas {...sharedMapProps} hoveredPoint={hoveredPoint} playback={playback} />
+            ) : mapViewMode === '3d' ? (
               <Map3DCanvas {...sharedMapProps} hoveredPoint={hoveredPoint} playback={playback} />
             ) : (
               <MapCanvas {...sharedMapProps} />

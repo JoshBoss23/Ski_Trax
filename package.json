@@ -10,6 +10,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "fetch:pistes": "tsx scripts/fetch-pistes.ts",
+    "fetch:infra": "tsx scripts/fetch-alpine-infra.ts",
+    "fetch:canopy": "tsx scripts/fetch-canopy.ts",
     "build:data": "tsx scripts/build-tracks-data.ts"
   },
   "dependencies": {
@@ -17,13 +19,15 @@
     "lucide-react": "^0.468.0",
     "maplibre-gl": "^4.7.1",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@types/leaflet": "^1.9.14",
     "@types/node": "^22.0.0",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
+    "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "^4.3.4",
     "tsx": "^4.19.2",
     "typescript": "~5.6.2",

@@ -68,7 +68,8 @@ export function useTrackPlayback({
     ? activeRun.endTimeOffsetSec
     : (points[points.length - 1]?.[5] ?? Math.max(1, activeTrack?.durationSec ?? 1));
 
-  const isPovActive = mapViewMode === '3d' && cameraMode !== 'free';
+  const is3DView = mapViewMode === '3d' || mapViewMode === 'alpine';
+  const isPovActive = is3DView && cameraMode !== 'free';
   const availableSpeeds = isPovActive ? POV_PLAYBACK_SPEEDS : OVERVIEW_PLAYBACK_SPEEDS;
 
   // Reset playback when switching tracks or filtered/raw mode
@@ -86,7 +87,7 @@ export function useTrackPlayback({
     if (pendingAutoPovRef.current && points.length >= 2) {
       const mode = pendingAutoPovRef.current;
       pendingAutoPovRef.current = null;
-      if (mapViewMode !== '3d') {
+      if (!is3DView) {
         onChangeMapViewMode('3d');
       }
       setCameraModeState(mode);
@@ -99,12 +100,12 @@ export function useTrackPlayback({
     }
   }, [activeRun?.runNumber, playStartSec]);
 
-  // If user switches from 3D to 2D, drop POV camera lock
+  // If user switches from 3D/Alpine to 2D, drop POV camera lock
   useEffect(() => {
-    if (mapViewMode !== '3d' && cameraMode !== 'free') {
+    if (!is3DView && cameraMode !== 'free') {
       setCameraModeState('free');
     }
-  }, [mapViewMode, cameraMode]);
+  }, [is3DView, cameraMode]);
 
   // High-frequency requestAnimationFrame playback loop
   useEffect(() => {
@@ -179,7 +180,7 @@ export function useTrackPlayback({
   const setCameraMode = useCallback(
     (mode: PovCameraMode) => {
       if (mode !== 'free') {
-        if (mapViewMode !== '3d') {
+        if (!is3DView) {
           onChangeMapViewMode('3d');
         }
         setPlaybackRate((prev) =>
@@ -193,13 +194,13 @@ export function useTrackPlayback({
       }
       setCameraModeState(mode);
     },
-    [mapViewMode, onChangeMapViewMode]
+    [is3DView, onChangeMapViewMode]
   );
 
   const startPovReplay = useCallback(
     (mode: 'pov' | 'chase' = 'pov') => {
       if (!canPlay) return;
-      if (mapViewMode !== '3d') {
+      if (!is3DView) {
         onChangeMapViewMode('3d');
       }
       setCameraModeState(mode);

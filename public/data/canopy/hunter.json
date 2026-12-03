@@ -1,0 +1,28 @@
+{
+  "resortId": "hunter",
+  "source": "Meta/WRI Global Canopy Height Map (1m CHM)",
+  "quadkeys": [
+    "030232312"
+  ],
+  "width": 2048,
+  "height": 2048,
+  "mercatorBounds": {
+    "minX": -8266805.813856601,
+    "maxX": -8258572.59440486,
+    "minY": 5188266.284638296,
+    "maxY": 5194646.92002188
+  },
+  "geoBounds": {
+    "minLat": 42.18190025149267,
+    "maxLat": 42.22435974850733,
+    "minLon": -74.26198013435504,
+    "maxLon": -74.18801986564496
+  },
+  "heightScale": 0.25,
+  "stats": {
+    "treedFraction": 0.8427,
+    "meanCanopyHeightM": 14.97,
+    "maxCanopyHeightM": 37,
+    "detectedCrownPeaks": 192955
+  }
+}
