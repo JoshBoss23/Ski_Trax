@@ -294,7 +294,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         const prev = pts[i - 1];
         const latDiff = Math.abs(pt[0] - prev[0]);
         const lonDiff = Math.abs(pt[1] - prev[1]);
-        const isGap = pt[4] === -1 || latDiff > 0.015 || lonDiff > 0.015;
+        const isGap = pt[4] === -1 || latDiff > 0.0025 || lonDiff > 0.003;
 
         const nextColor = getPointColor(
           colorMode,

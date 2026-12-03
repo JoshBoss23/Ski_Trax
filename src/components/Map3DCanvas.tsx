@@ -51,6 +51,10 @@ interface Map3DCanvasProps {
   isLoadingGeometry: boolean;
 }
 
+const DEFAULT_FOV_DEG = 36.86989764584402;
+const POV_FOV_DEG = 52;
+const CHASE_FOV_DEG = 45;
+
 const BASE_TILE_CONFIG: Record<
   MapLayerId,
   { tiles: string[]; maxzoom: number; attribution: string; labelsTiles?: string[] }
@@ -192,8 +196,28 @@ function buildBaseStyle(
     }
   );
 
+  const sky: maplibregl.StyleSpecification['sky'] =
+    mapLayer === 'dark-alpine'
+      ? {
+          'sky-color': '#0b1930',
+          'sky-horizon-blend': 0.5,
+          'horizon-color': '#1e3a5f',
+          'horizon-fog-blend': 0.65,
+          'fog-color': '#13243d',
+          'fog-ground-blend': 0.45
+        }
+      : {
+          'sky-color': '#4a86c8',
+          'sky-horizon-blend': 0.55,
+          'horizon-color': '#c9dff2',
+          'horizon-fog-blend': 0.75,
+          'fog-color': '#dce8f4',
+          'fog-ground-blend': 0.52
+        };
+
   return {
     version: 8,
+    sky,
     sources,
     layers,
     terrain: {
@@ -235,6 +259,9 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
   const trackTooltipRef = useRef<maplibregl.Popup | null>(null);
   const povSmoothRef = useRef<PovCameraSmoothState>(createInitialSmoothState());
   const lastCamUpdateRef = useRef<number>(0);
+  const prevCameraModeRef = useRef(playback.cameraMode);
+  const hadDemFallbackRef = useRef<boolean>(false);
+  const [terrainSyncTick, setTerrainSyncTick] = useState<number>(0);
   const [mapReady, setMapReady] = useState<boolean>(false);
   const [webglError, setWebglError] = useState<string | null>(null);
   const [terrainExaggeration, setTerrainExaggeration] = useState<number>(1.35);
@@ -250,6 +277,8 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
     () => clusters.map((c) => c.resortId).join(','),
     [clusters]
   );
+
+  const isPovFirstPerson = playback.cameraMode === 'pov';
 
   // Build GeoJSON features for visible tracks
   const tracksGeoJson = useMemo(() => {
@@ -306,8 +335,34 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
         if (segCoords.length < 2) return;
         if (hideChairlifts && segType === 2) return;
         const isLift = segType === 2 && colorMode === 'activity';
-        const opacity = hasRunFocus ? (inRun ? 1.0 : 0.22) : isLift ? 0.65 : 0.94;
-        const width = hasRunFocus ? (inRun ? 5.0 : 2.2) : selectedTrack ? 3.8 : 3.0;
+        const opacity = isPovFirstPerson
+          ? hasRunFocus
+            ? inRun
+              ? 0.72
+              : 0.15
+            : isLift
+            ? 0.45
+            : 0.72
+          : hasRunFocus
+          ? inRun
+            ? 1.0
+            : 0.22
+          : isLift
+          ? 0.65
+          : 0.94;
+        const width = isPovFirstPerson
+          ? hasRunFocus
+            ? inRun
+              ? 3.2
+              : 1.8
+            : 3.2
+          : hasRunFocus
+          ? inRun
+            ? 5.0
+            : 2.2
+          : selectedTrack
+          ? 3.8
+          : 3.0;
 
         features.push({
           type: 'Feature',
@@ -336,7 +391,7 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
         const prev = pts[i - 1];
         const latDiff = Math.abs(pt[0] - prev[0]);
         const lonDiff = Math.abs(pt[1] - prev[1]);
-        const isGap = pt[4] === -1 || latDiff > 0.015 || lonDiff > 0.015;
+        const isGap = pt[4] === -1 || latDiff > 0.0025 || lonDiff > 0.003;
 
         const nextColor = getPointColor(
           colorMode,
@@ -382,7 +437,8 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
     selectedRun,
     colorMode,
     hideChairlifts,
-    currentZoom
+    currentZoom,
+    isPovFirstPerson
   ]);
 
   const tracksGeoJsonRef = useRef(tracksGeoJson);
@@ -400,7 +456,7 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
         zoom: 3.5,
         pitch: 0,
         bearing: 0,
-        maxPitch: 84
+        maxPitch: 85
       });
 
       map.addControl(
@@ -447,6 +503,10 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
         pinsRef.current.forEach(refreshMarkerElevation);
         refreshMarkerElevation(speedPinRef.current);
         refreshMarkerElevation(hoverMarkerRef.current);
+        if (hadDemFallbackRef.current && playbackRef.current.isPovActive) {
+          hadDemFallbackRef.current = false;
+          setTerrainSyncTick((t) => t + 1);
+        }
       });
 
       // Release POV camera lock if the user manually grabs/drags the 3D map
@@ -617,8 +677,11 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
 
     clearMarkers();
 
-    // Top Speed Callout Pin
-    if (selectedRun || selectedTrack || (selectedResort && currentZoom >= 11)) {
+    // Top Speed Callout Pin (hidden in first-person POV so rider's view stays clear)
+    if (
+      playback.cameraMode !== 'pov' &&
+      (selectedRun || selectedTrack || (selectedResort && currentZoom >= 11))
+    ) {
       const bestTrack = selectedTrack
         ? selectedTrack
         : selectedResort!.tracks.reduce(
@@ -703,33 +766,71 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
     }
 
     return clearMarkers;
-  }, [clusters, selectedResort, selectedTrack, selectedRun, currentZoom, playback.isPovActive, units, mapReady]);
+  }, [
+    clusters,
+    selectedResort,
+    selectedTrack,
+    selectedRun,
+    currentZoom,
+    playback.isPovActive,
+    playback.cameraMode,
+    units,
+    mapReady
+  ]);
 
   // 3D POV / Chase Camera Driver
   useEffect(() => {
     const map = mapRef.current;
     const frame = playback.playbackFrame;
     const mode = playback.cameraMode;
+    const prevMode = prevCameraModeRef.current;
+    prevCameraModeRef.current = mode;
 
-    if (!map || !mapReady || mode === 'free' || !frame) {
+    if (!map || !mapReady) return;
+
+    if (mode === 'free' || !frame) {
       povSmoothRef.current = createInitialSmoothState();
       lastCamUpdateRef.current = 0;
+      hadDemFallbackRef.current = false;
+      let fovRestored = false;
+      if (Math.abs(map.transform.fov - DEFAULT_FOV_DEG) > 0.05) {
+        map.transform.fov = DEFAULT_FOV_DEG;
+        fovRestored = true;
+      }
+      if (prevMode !== 'free' && mode === 'free' && !map.isMoving() && map.getPitch() > 60) {
+        map.easeTo({ pitch: 58, duration: 400 });
+      } else if (fovRestored) {
+        map.triggerRepaint();
+      }
       return;
+    }
+
+    const targetFov = mode === 'pov' ? POV_FOV_DEG : CHASE_FOV_DEG;
+    if (Math.abs(map.transform.fov - targetFov) > 0.05) {
+      map.transform.fov = targetFov;
     }
 
     const now = performance.now();
     const dtSec = lastCamUpdateRef.current > 0 ? (now - lastCamUpdateRef.current) / 1000 : 1 / 60;
     lastCamUpdateRef.current = now;
 
+    hadDemFallbackRef.current = false;
     const queryGroundElevation = (lngLat: [number, number], fallbackEleM: number): number => {
       try {
-        const demEle = map.queryTerrainElevation(lngLat);
-        if (demEle !== null && Number.isFinite(demEle)) {
-          return demEle;
+        const terrain = map.terrain;
+        if (terrain) {
+          const demEle = terrain.getElevationForLngLatZoom(
+            new maplibregl.LngLat(lngLat[0], lngLat[1]),
+            map.transform.tileZoom
+          );
+          if (Number.isFinite(demEle) && (demEle !== 0 || Math.abs(fallbackEleM) <= 10)) {
+            return demEle;
+          }
         }
       } catch {
         // Fallback when DEM tile is not yet decoded
       }
+      hadDemFallbackRef.current = true;
       return fallbackEleM * terrainExaggeration;
     };
 
@@ -738,11 +839,16 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
       mode,
       queryGroundElevation,
       povSmoothRef.current,
-      dtSec
+      dtSec,
+      terrainExaggeration
     );
     povSmoothRef.current = pose.smoothState;
 
     try {
+      if (map.terrain && Number.isFinite(pose.toAltM)) {
+        map.transform.elevation = pose.toAltM;
+      }
+
       const camOpts = map.calculateCameraOptionsFromTo(
         new maplibregl.LngLat(pose.fromLngLat[0], pose.fromLngLat[1]),
         pose.fromAltM,
@@ -750,25 +856,25 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
         pose.toAltM
       );
 
-      const clampedPitch = Math.max(
+      const safePitch = Math.max(
         pose.minPitch,
-        Math.min(pose.maxPitch, camOpts.pitch ?? (mode === 'pov' ? 74 : 66))
+        Math.min(pose.maxPitch, camOpts.pitch ?? (mode === 'pov' ? 74 : 68))
       );
-      const clampedZoom = Math.max(
+      const safeZoom = Math.max(
         13.5,
-        Math.min(18.2, camOpts.zoom ?? (mode === 'pov' ? 16.8 : 15.6))
+        Math.min(18.2, camOpts.zoom ?? (mode === 'pov' ? 16.5 : 15.6))
       );
 
       map.jumpTo({
         center: camOpts.center,
-        zoom: clampedZoom,
-        pitch: clampedPitch,
+        zoom: safeZoom,
+        pitch: safePitch,
         bearing: camOpts.bearing
       });
     } catch {
       // Guard against degenerate camera vectors
     }
-  }, [playback.playbackFrame, playback.cameraMode, terrainExaggeration, mapReady]);
+  }, [playback.playbackFrame, playback.cameraMode, terrainExaggeration, terrainSyncTick, mapReady]);
 
   // Keyboard shortcuts during active 3D POV replay (Space = Play/Pause, C = POV/Chase, Esc = Exit)
   useEffect(() => {

@@ -37,7 +37,7 @@ export function filterSkiTrack(allPts: RawTrackPoint[]): KinematicsFilterResult 
   let glitchCount = 0;
 
   // Step 1: Remove GPS teleport jumps and single-point position glitches
-  const cleanPts: RawTrackPoint[] = [allPts[0]];
+  const cleanPts: RawTrackPoint[] = [{ ...allPts[0] }];
   for (let i = 1; i < allPts.length; i++) {
     const prev = cleanPts[cleanPts.length - 1];
     const cur = allPts[i];
@@ -50,6 +50,10 @@ export function filterSkiTrack(allPts: RawTrackPoint[]): KinematicsFilterResult 
       continue;
     }
     if (sameSeg && dt > 0 && dt < 120.0 && d / dt > 36.0) {
+      glitchCount++;
+      continue;
+    }
+    if (sameSeg && dt >= 120.0 && d / dt > 50.0) {
       glitchCount++;
       continue;
     }
@@ -68,7 +72,7 @@ export function filterSkiTrack(allPts: RawTrackPoint[]): KinematicsFilterResult 
         }
       }
     }
-    cleanPts.push(cur);
+    cleanPts.push({ ...cur });
   }
 
   const n = cleanPts.length;
@@ -83,13 +87,28 @@ export function filterSkiTrack(allPts: RawTrackPoint[]): KinematicsFilterResult 
     };
   }
 
-  // Step 2: Smoothed elevation (5-point window within segment) & step kinematics
+  // Step 1.5: Sanitize sub-zero barometer plunges and stationary indoor barometer excursions
+  sanitizeBarometerGlitches(cleanPts);
+
+  // Step 2: Gap-aware smoothed elevation (5-point window within segment) & step kinematics
   const smoothEle = new Float64Array(n);
   for (let i = 0; i < n; i++) {
-    let sumE = 0;
-    let cntE = 0;
-    for (let j = Math.max(0, i - 2); j <= Math.min(n - 1, i + 2); j++) {
-      if (cleanPts[j].segIndex === cleanPts[i].segIndex && cleanPts[j].ele > 0) {
+    let sumE = cleanPts[i].ele > 0 ? cleanPts[i].ele : 0;
+    let cntE = cleanPts[i].ele > 0 ? 1 : 0;
+    for (let j = i - 1; j >= Math.max(0, i - 2); j--) {
+      const dt = (cleanPts[j + 1].timeMs - cleanPts[j].timeMs) / 1000;
+      const d = haversineMeters(cleanPts[j].lat, cleanPts[j].lon, cleanPts[j + 1].lat, cleanPts[j + 1].lon);
+      if (cleanPts[j].segIndex !== cleanPts[i].segIndex || dt > 45.0 || d > 80.0) break;
+      if (cleanPts[j].ele > 0) {
+        sumE += cleanPts[j].ele;
+        cntE++;
+      }
+    }
+    for (let j = i + 1; j <= Math.min(n - 1, i + 2); j++) {
+      const dt = (cleanPts[j].timeMs - cleanPts[j - 1].timeMs) / 1000;
+      const d = haversineMeters(cleanPts[j - 1].lat, cleanPts[j - 1].lon, cleanPts[j].lat, cleanPts[j].lon);
+      if (cleanPts[j].segIndex !== cleanPts[i].segIndex || dt > 45.0 || d > 80.0) break;
+      if (cleanPts[j].ele > 0) {
         sumE += cleanPts[j].ele;
         cntE++;
       }
@@ -148,6 +167,7 @@ export function filterSkiTrack(allPts: RawTrackPoint[]): KinematicsFilterResult 
     while (
       l > 0 &&
       cleanPts[l - 1].segIndex === cleanPts[i].segIndex &&
+      cleanPts[l].timeMs - cleanPts[l - 1].timeMs <= 60000 &&
       cleanPts[i].timeMs - cleanPts[l].timeMs < 20000 &&
       i - l < 25
     ) {
@@ -157,6 +177,7 @@ export function filterSkiTrack(allPts: RawTrackPoint[]): KinematicsFilterResult 
     while (
       r < n - 1 &&
       cleanPts[r + 1].segIndex === cleanPts[i].segIndex &&
+      cleanPts[r + 1].timeMs - cleanPts[r].timeMs <= 60000 &&
       cleanPts[r].timeMs - cleanPts[i].timeMs < 20000 &&
       r - i < 25
     ) {
@@ -192,20 +213,32 @@ export function filterSkiTrack(allPts: RawTrackPoint[]): KinematicsFilterResult 
   const isVehicle = new Uint8Array(n);
 
   for (const [s0, s1] of sessions) {
-    if (s1 - s0 < 10) continue;
+    if (s1 - s0 < 10) {
+      if (sessions.length > 1) {
+        for (let i = s0; i <= s1; i++) keep[i] = 0;
+      }
+      continue;
+    }
 
     // Identify vehicle transport points inside the session:
     // 1. Uphill at vehicle speeds (> 26.5 km/h with grade > +1.8% and dEle > +4.5m)
-    // 2. Fast travel (> 32 km/h) on flat/gentle road grade (|grade| < 6.2%) over >= 120m
-    // 3. Highway speed (> 58 km/h) on shallow road grade (|grade| < 8.2%) over >= 200m
+    // 2. Flat/uphill road travel (> 32 km/h) with grade in (-2.5%, +6.2%) over >= 120m
+    // 3. Fast downhill road travel (> 46 km/h) on gentle road grade (|grade| < 6.2%) over >= 160m
+    // 4. Highway speed (> 58 km/h) on shallow road grade (|grade| < 8.2%) over >= 200m
     for (let i = s0; i <= s1; i++) {
       const fastUphill =
         winDistM[i] >= 90.0 && winDEle[i] > 4.5 && winGrade[i] > 0.018 && winSpeedKmh[i] > 26.5;
       const fastFlatRoad =
-        winDistM[i] >= 120.0 && Math.abs(winGrade[i]) < 0.062 && winSpeedKmh[i] > 32.0;
+        winDistM[i] >= 120.0 &&
+        winGrade[i] > -0.025 &&
+        winGrade[i] < 0.062 &&
+        winSpeedKmh[i] > 32.0 &&
+        winLinearity[i] >= 0.65;
+      const fastDownhillRoad =
+        winDistM[i] >= 160.0 && Math.abs(winGrade[i]) < 0.062 && winSpeedKmh[i] > 46.0;
       const fastHighway =
         winDistM[i] >= 200.0 && Math.abs(winGrade[i]) < 0.082 && winSpeedKmh[i] > 58.0;
-      if (fastUphill || fastFlatRoad || fastHighway) {
+      if (fastUphill || fastFlatRoad || fastDownhillRoad || fastHighway) {
         isVehicle[i] = 1;
       }
     }
@@ -326,9 +359,23 @@ export function filterSkiTrack(allPts: RawTrackPoint[]): KinematicsFilterResult 
       }
     }
 
-    // Session start trim (before first lift ride or first valid ski run)
-    let firstValidIdx = s0;
-    for (let i = s0; i <= s1; i++) {
+    // Session start trim (before first lift ride or first valid ski run, skipping any pre-lift vehicle segments)
+    let searchStart = s0;
+    if (liftRides.length > 0) {
+      let lastPreLiftVehicle = -1;
+      for (let i = liftRides[0][0] - 1; i >= s0; i--) {
+        if (isVehicle[i]) {
+          lastPreLiftVehicle = i;
+          break;
+        }
+      }
+      if (lastPreLiftVehicle >= 0) {
+        searchStart = lastPreLiftVehicle + 1;
+      }
+    }
+
+    let firstValidIdx = searchStart;
+    for (let i = searchStart; i <= s1; i++) {
       const isValidStart =
         Boolean(isLift[i]) ||
         (!isVehicle[i] &&
@@ -339,7 +386,7 @@ export function filterSkiTrack(allPts: RawTrackPoint[]): KinematicsFilterResult 
       if (isValidStart) {
         firstValidIdx = i;
         while (
-          firstValidIdx > s0 &&
+          firstValidIdx > searchStart &&
           !isVehicle[firstValidIdx - 1] &&
           cleanPts[i].timeMs - cleanPts[firstValidIdx - 1].timeMs <= 90000
         ) {
@@ -391,9 +438,38 @@ export function filterSkiTrack(allPts: RawTrackPoint[]): KinematicsFilterResult 
   const filteredPts: RawTrackPoint[] = [];
   let vehicleCount = 0;
   let trimmedCount = 0;
+  let outSegIndex = 0;
+  let prevKeptIdx = -1;
+  let lastPauseEndTimeMs = -Infinity;
+
   for (let i = 0; i < n; i++) {
+    if (i > 0) {
+      const stepDt = (cleanPts[i].timeMs - cleanPts[i - 1].timeMs) / 1000;
+      if (stepDt > 30.0) {
+        lastPauseEndTimeMs = cleanPts[i].timeMs;
+      }
+    }
+
     if (keep[i]) {
-      filteredPts.push(cleanPts[i]);
+      if (prevKeptIdx !== -1) {
+        const prev = cleanPts[prevKeptIdx];
+        const cur = cleanPts[i];
+        const d = haversineMeters(prev.lat, prev.lon, cur.lat, cur.lon);
+        const dt = (cur.timeMs - prev.timeMs) / 1000;
+        const origSegChanged = cur.segIndex !== prev.segIndex;
+        const droppedGap = i > prevKeptIdx + 1 && (d > 40.0 || dt > 15.0);
+        const rawDropout = dt > 45.0 && d > 80.0;
+        const afterRecentPause = prev.timeMs - lastPauseEndTimeMs <= 15000;
+        const wakeupSnap =
+          afterRecentPause && dt > 0 && dt <= 15.0 && d > 70.0 && (d / dt) * 3.6 > 65.0;
+
+        if (wakeupSnap) glitchCount++;
+        if (origSegChanged || droppedGap || rawDropout || wakeupSnap) {
+          outSegIndex++;
+        }
+      }
+      filteredPts.push({ ...cleanPts[i], segIndex: outSegIndex });
+      prevKeptIdx = i;
     } else if (isVehicle[i]) {
       vehicleCount++;
     } else {
@@ -420,4 +496,91 @@ export function filterSkiTrack(allPts: RawTrackPoint[]): KinematicsFilterResult 
     trimmedCount,
     removedCount: allPts.length - filteredPts.length
   };
+}
+
+/**
+ * Sanitizes impossible sub-zero barometer plunges and stationary indoor barometer excursions
+ * in place on cloned `cleanPts` without clamping legitimate low-elevation ski bases.
+ */
+function sanitizeBarometerGlitches(pts: RawTrackPoint[]): void {
+  const n = pts.length;
+  const posEles = pts
+    .filter((p) => p.ele > 1)
+    .map((p) => p.ele)
+    .sort((a, b) => a - b);
+  if (posEles.length < 10) return;
+
+  const medianEle = posEles[Math.floor(posEles.length / 2)];
+
+  // Pass A: Sub-zero barometer plunges when the track is well above sea level
+  if (medianEle > 50) {
+    for (let i = 0; i < n; i++) {
+      if (pts[i].ele > 0) continue;
+
+      let zeroEnd = i;
+      while (zeroEnd + 1 < n && pts[zeroEnd + 1].segIndex === pts[i].segIndex && pts[zeroEnd + 1].ele <= 0) {
+        zeroEnd++;
+      }
+
+      let l = i;
+      while (l > 0 && pts[l - 1].segIndex === pts[i].segIndex) {
+        const d = haversineMeters(pts[l - 1].lat, pts[l - 1].lon, pts[i].lat, pts[i].lon);
+        const dtMs = pts[i].timeMs - pts[l - 1].timeMs;
+        if (d > 120.0 || dtMs > 900_000) break;
+        if (pts[l].ele >= 35.0 && pts[l - 1].ele <= pts[l].ele) break;
+        if (pts[l - 1].ele < pts[l].ele - 3.0) break;
+        l--;
+      }
+
+      let r = zeroEnd;
+      while (r + 1 < n && pts[r + 1].segIndex === pts[i].segIndex) {
+        const d = haversineMeters(pts[r + 1].lat, pts[r + 1].lon, pts[zeroEnd].lat, pts[zeroEnd].lon);
+        const dtMs = pts[r + 1].timeMs - pts[zeroEnd].timeMs;
+        if (d > 120.0 || dtMs > 900_000) break;
+        if (pts[l].ele > 0 && pts[r].ele >= pts[l].ele - 10.0) break;
+        if (pts[r].ele >= 35.0 && pts[r + 1].ele < pts[r].ele - 3.0) break;
+        r++;
+      }
+
+      const leftValid = pts[l].ele > 0;
+      const rightValid = pts[r].ele > 0;
+      if (leftValid && rightValid && r > l) {
+        for (let k = l + 1; k < r; k++) {
+          const frac = (k - l) / (r - l);
+          pts[k].ele = pts[l].ele + frac * (pts[r].ele - pts[l].ele);
+        }
+      } else if (rightValid) {
+        for (let k = l; k < r; k++) pts[k].ele = pts[r].ele;
+      } else if (leftValid) {
+        for (let k = l + 1; k <= r; k++) pts[k].ele = pts[l].ele;
+      }
+      i = r;
+    }
+  }
+
+  // Pass B: Stationary indoor barometer excursions (>= 25m spike/drop that recovers within 50m radius)
+  for (let i = 0; i < n; i++) {
+    let b = i;
+    while (
+      b + 1 < n &&
+      pts[b + 1].segIndex === pts[i].segIndex &&
+      haversineMeters(pts[i].lat, pts[i].lon, pts[b + 1].lat, pts[b + 1].lon) <= 50.0
+    ) {
+      b++;
+    }
+    if (b - i >= 4 && pts[b].timeMs - pts[i].timeMs >= 30_000) {
+      let maxDev = 0;
+      for (let k = i + 1; k < b; k++) {
+        const dev = Math.abs(pts[k].ele - pts[i].ele);
+        if (dev > maxDev) maxDev = dev;
+      }
+      if (maxDev >= 25.0 && Math.abs(pts[b].ele - pts[i].ele) <= 20.0) {
+        for (let k = i + 1; k < b; k++) {
+          const frac = (k - i) / (b - i);
+          pts[k].ele = pts[i].ele + frac * (pts[b].ele - pts[i].ele);
+        }
+        i = b;
+      }
+    }
+  }
 }

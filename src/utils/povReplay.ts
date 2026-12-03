@@ -34,6 +34,7 @@ export interface PovCameraSmoothState {
   toLat: number;
   toLon: number;
   toAltM: number;
+  lookDistM: number;
 }
 
 export interface PovCameraPose {
@@ -296,73 +297,152 @@ export function createInitialSmoothState(): PovCameraSmoothState {
     fromAltM: 0,
     toLat: 0,
     toLon: 0,
-    toAltM: 0
+    toAltM: 0,
+    lookDistM: 0
   };
 }
 
+function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, val));
+}
+
 /**
- * Compute exponentially-smoothed 3D camera pose (from -> to) for POV or Chase mode.
- * `groundEleAtFrom` and `groundEleAtTo` should be queried from MapLibre's terrain
- * (already scaled by terrainExaggeration) with a GPX elevation fallback.
+ * Compute terrain-adaptive, zero-clipping 3D camera pose (from -> to) for POV or Chase mode.
+ * `queryGroundElevation` must return absolute terrain elevation in meters (already scaled by
+ * `terrainExaggeration`) with a GPX elevation fallback.
  */
 export function computePovCameraPose(
   frame: InterpolatedTrackFrame,
   mode: Exclude<PovCameraMode, 'free'>,
   queryGroundElevation: (lngLat: [number, number], fallbackEleM: number) => number,
   prev: PovCameraSmoothState,
-  dtSec: number
+  dtSec: number,
+  terrainExaggeration = 1.35
 ): PovCameraPose {
   const safeDt = Math.max(0.004, Math.min(0.25, dtSec));
   const reset = !prev.initialized || prev.mode !== mode || frame.isGap;
 
-  // Smooth the heading first so turns carve fluidly without GPS jitter
-  const bearingTau = mode === 'pov' ? 0.42 : 0.5;
+  // 1. Smooth the heading first so turns carve fluidly without GPS jitter
+  const bearingTau = mode === 'pov' ? 0.35 : 0.45;
   const bearingAlpha = reset ? 1 : 1 - Math.exp(-safeDt / bearingTau);
   const smoothBearing = reset
     ? frame.bearingDeg
     : lerpAngleDeg(prev.bearingDeg, frame.bearingDeg, bearingAlpha);
 
-  // Desired camera eye ("from") and target ("to") based on mode
-  const backDistM = mode === 'pov' ? 14 : 135;
-  const aheadDistM = mode === 'pov' ? 165 : 55;
-  const eyeClearanceM = mode === 'pov' ? 24 : 68;
-  const targetOffsetM = mode === 'pov' ? 2 : 4;
-
+  // 2. Smooth horizontal eye position behind the rider
+  const backDistM = mode === 'pov' ? 4 : 95;
   const [rawFromLat, rawFromLon] = destinationPoint(
     frame.lat,
     frame.lon,
     normalizeBearingDeg(smoothBearing + 180),
     backDistM
   );
-  const [rawToLat, rawToLon] = destinationPoint(
-    frame.lat,
-    frame.lon,
-    smoothBearing,
-    aheadDistM
-  );
-
-  const skierGroundEle = queryGroundElevation([frame.lon, frame.lat], frame.eleM);
-  const fromGroundEle = queryGroundElevation([rawFromLon, rawFromLat], frame.eleM);
-  const toGroundEle = queryGroundElevation([rawToLon, rawToLat], frame.lookAheadEleM);
-
-  // Ensure the camera never dips below the terrain surface even over convex ridges
-  const rawFromAltM =
-    mode === 'pov'
-      ? Math.max(fromGroundEle, skierGroundEle) + eyeClearanceM
-      : Math.max(fromGroundEle + 36, skierGroundEle + eyeClearanceM);
-  const rawToAltM = toGroundEle + targetOffsetM;
-
-  // Frame-rate-independent exponential smoothing for position & altitude
-  const posAlpha = reset ? 1 : 1 - Math.exp(-safeDt / 0.16);
-  const altAlpha = reset ? 1 : 1 - Math.exp(-safeDt / 0.28);
-
+  const posAlpha = reset ? 1 : 1 - Math.exp(-safeDt / 0.14);
   const fromLat = reset ? rawFromLat : prev.fromLat + (rawFromLat - prev.fromLat) * posAlpha;
   const fromLon = reset ? rawFromLon : prev.fromLon + (rawFromLon - prev.fromLon) * posAlpha;
-  const fromAltM = reset ? rawFromAltM : prev.fromAltM + (rawFromAltM - prev.fromAltM) * altAlpha;
 
-  const toLat = reset ? rawToLat : prev.toLat + (rawToLat - prev.toLat) * posAlpha;
-  const toLon = reset ? rawToLon : prev.toLon + (rawToLon - prev.toLon) * posAlpha;
-  const toAltM = reset ? rawToAltM : prev.toAltM + (rawToAltM - prev.toAltM) * altAlpha;
+  // 3. Multi-sample local terrain clearance envelope around the eye & rider
+  const eyeGroundEle = queryGroundElevation([fromLon, fromLat], frame.eleM);
+  const skierGroundEle = queryGroundElevation([frame.lon, frame.lat], frame.eleM);
+  const ringRadiusM = mode === 'pov' ? 14 : 24;
+  let localMaxGround = Math.max(eyeGroundEle, skierGroundEle);
+  for (const offsetDeg of [0, 90, 180, 270]) {
+    const [rLat, rLon] = destinationPoint(
+      fromLat,
+      fromLon,
+      normalizeBearingDeg(smoothBearing + offsetDeg),
+      ringRadiusM
+    );
+    const rEle = queryGroundElevation([rLon, rLat], frame.eleM);
+    if (rEle > localMaxGround) localMaxGround = rEle;
+  }
+
+  const baseEyeClearanceM =
+    mode === 'pov' ? 7 + 3 * terrainExaggeration : 32 + 12 * terrainExaggeration;
+  let hardFloorEyeAltM = localMaxGround + baseEyeClearanceM;
+
+  // 4. Terrain-adaptive realistic gaze pitch
+  const expectedEleAt = (distM: number): number => frame.eleM + (frame.gradePct / 100) * distM;
+  const [probeLat, probeLon] = destinationPoint(fromLat, fromLon, smoothBearing, 120);
+  const probe120Ele = queryGroundElevation([probeLon, probeLat], expectedEleAt(120));
+  const localSlopeDeg = clamp(
+    Math.atan2(probe120Ele - eyeGroundEle, 120) * RAD_TO_DEG,
+    -40,
+    35
+  );
+  const desiredPitchDeg =
+    mode === 'pov'
+      ? clamp(79 + localSlopeDeg * 0.45, 67, 83.5)
+      : clamp(70 + localSlopeDeg * 0.35, 58, 78);
+
+  // 5. Ray-march ground intersection along gaze ray for look-at target
+  const candidates =
+    mode === 'pov' ? [150, 190, 235, 285, 345, 420] : [180, 230, 285, 350, 440];
+  const dMin = candidates[0];
+  const dMax = candidates[candidates.length - 1];
+  const tanDown = Math.tan((90 - desiredPitchDeg) * DEG_TO_RAD);
+
+  let rawLookDistM = dMax;
+  let prevDist = dMin;
+  let prevDiff = 0;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const d = candidates[i];
+    const [cLat, cLon] = destinationPoint(fromLat, fromLon, smoothBearing, d);
+    const groundEle = queryGroundElevation([cLon, cLat], expectedEleAt(d));
+    const rayAlt = hardFloorEyeAltM - d * tanDown;
+    const diff = rayAlt - groundEle;
+
+    if (diff <= 0) {
+      if (i === 0) {
+        rawLookDistM = dMin;
+      } else {
+        const t = prevDiff > 0 ? prevDiff / (prevDiff - diff) : 0;
+        rawLookDistM = prevDist + (d - prevDist) * clamp(t, 0, 1);
+      }
+      break;
+    }
+
+    prevDist = d;
+    prevDiff = diff;
+  }
+
+  const distAlpha = reset ? 1 : 1 - Math.exp(-safeDt / 0.28);
+  const prevLookDist = prev.lookDistM > 0 ? prev.lookDistM : rawLookDistM;
+  const lookDistM = reset
+    ? rawLookDistM
+    : prevLookDist + (rawLookDistM - prevLookDist) * distAlpha;
+
+  const [toLat, toLon] = destinationPoint(fromLat, fromLon, smoothBearing, lookDistM);
+  // Keep toAltM exact (unsmoothed) so it matches the true terrain ground height at MapLibre's center
+  const toAltM = queryGroundElevation([toLon, toLat], expectedEleAt(lookDistM));
+
+  // 6. Sightline ridge-clearance + max-pitch floor
+  const sightlineFractions = [0.12, 0.25, 0.42, 0.62];
+  for (const t of sightlineFractions) {
+    const sampleDist = lookDistM * t;
+    const [sLat, sLon] = destinationPoint(fromLat, fromLon, smoothBearing, sampleDist);
+    const sampleGround = queryGroundElevation([sLon, sLat], expectedEleAt(sampleDist));
+    const margin = (mode === 'pov' ? 6 : 12) * (1 - t) + 2;
+    const requiredEyeAlt = (sampleGround + margin - toAltM * t) / (1 - t);
+    if (requiredEyeAlt > hardFloorEyeAltM) {
+      hardFloorEyeAltM = requiredEyeAlt;
+    }
+  }
+
+  const maxAllowedPitch = mode === 'pov' ? 83.5 : 78;
+  const minEyeAltForPitch =
+    toAltM + lookDistM * Math.tan((90 - maxAllowedPitch) * DEG_TO_RAD);
+  if (minEyeAltForPitch > hardFloorEyeAltM) {
+    hardFloorEyeAltM = minEyeAltForPitch;
+  }
+
+  // 7. Asymmetric smooth eye altitude with hard clearance floor (instant lift, smooth descent)
+  const altAlpha = reset ? 1 : 1 - Math.exp(-safeDt / 0.22);
+  const smoothedFromAltM = reset
+    ? hardFloorEyeAltM
+    : prev.fromAltM + (hardFloorEyeAltM - prev.fromAltM) * altAlpha;
+  const fromAltM = Math.max(smoothedFromAltM, hardFloorEyeAltM);
 
   const nextState: PovCameraSmoothState = {
     initialized: true,
@@ -373,7 +453,8 @@ export function computePovCameraPose(
     fromAltM,
     toLat,
     toLon,
-    toAltM
+    toAltM,
+    lookDistM
   };
 
   return {
@@ -382,8 +463,8 @@ export function computePovCameraPose(
     toLngLat: [toLon, toLat],
     toAltM,
     bearingDeg: smoothBearing,
-    minPitch: mode === 'pov' ? 42 : 48,
-    maxPitch: mode === 'pov' ? 82 : 76,
+    minPitch: mode === 'pov' ? 50 : 45,
+    maxPitch: mode === 'pov' ? 84.5 : 80,
     smoothState: nextState
   };
 }

@@ -59,4 +59,68 @@ describe('gpxParser & resorts helpers', () => {
       '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'
     );
   });
+
+  it('does not smear smoothed elevation across large time/distance gaps', () => {
+    const t0 = Date.parse('2022-03-18T10:00:00-04:00');
+    const trkpts: string[] = [];
+    // 10 points at 764m moving slowly
+    for (let i = 0; i < 10; i++) {
+      const lat = (43.615 - i * 0.00004).toFixed(6);
+      const iso = new Date(t0 + i * 2000).toISOString();
+      trkpts.push(`<trkpt lat="${lat}" lon="-72.807"><ele>764</ele><time>${iso}</time></trkpt>`);
+    }
+    // 400s / 1400m jump to 1226m (same trkseg, simulates paused/dropped recording)
+    for (let i = 0; i < 10; i++) {
+      const lat = (43.602 - i * 0.00004).toFixed(6);
+      const iso = new Date(t0 + 420_000 + i * 2000).toISOString();
+      trkpts.push(`<trkpt lat="${lat}" lon="-72.818"><ele>1226</ele><time>${iso}</time></trkpt>`);
+    }
+    const gpx = `<gpx version="1.1"><trk><name>Gap Test</name><trkseg>${trkpts.join('')}</trkseg></trk></gpx>`;
+    const parsed = parseGpxXml(gpx, 'GapTest.gpx');
+    expect(parsed).not.toBeNull();
+    const pts = parsed!.geometry.points;
+    const preGap = pts.filter((p) => p[5] < 100 && p[4] !== -1);
+    const postGap = pts.filter((p) => p[5] >= 400);
+    expect(Math.max(...preGap.map((p) => p[2]))).toBeLessThan(770);
+    expect(Math.min(...postGap.map((p) => p[2]))).toBeGreaterThan(1220);
+  });
+
+  it('classifies straight constant-speed downhill gondola spans as lift (segType=2) and excludes from runs', () => {
+    const t0 = Date.parse('2024-01-30T11:00:00-08:00');
+    const trkpts: string[] = [];
+    let curMs = t0;
+    let lat = 50.095;
+    let ele = 1850;
+    // 1. Real ski run: 45s at 13 m/s south, dropping 135m
+    for (let i = 0; i < 45; i++) {
+      lat -= 13.0 / 111195;
+      ele -= 3.0;
+      const lon = (-122.90 + (i % 4) * 0.00008).toFixed(6);
+      trkpts.push(`<trkpt lat="${lat.toFixed(6)}" lon="${lon}"><ele>${ele.toFixed(1)}</ele><time>${new Date(curMs).toISOString()}</time></trkpt>`);
+      curMs += 1000;
+    }
+    // 2. Uphill chairlift: 60s at 4.5 m/s north, climbing 150m
+    for (let i = 0; i < 60; i++) {
+      lat += 4.5 / 111195;
+      ele += 2.5;
+      trkpts.push(`<trkpt lat="${lat.toFixed(6)}" lon="-122.900000"><ele>${ele.toFixed(1)}</ele><time>${new Date(curMs).toISOString()}</time></trkpt>`);
+      curMs += 1000;
+    }
+    // 3. Straight constant-speed downhill gondola: 110s at exact 5.5 m/s (19.8 km/h) dropping 220m
+    for (let i = 0; i < 110; i++) {
+      lat -= 5.5 / 111195;
+      ele -= 2.0;
+      trkpts.push(`<trkpt lat="${lat.toFixed(6)}" lon="-122.900000"><ele>${ele.toFixed(1)}</ele><time>${new Date(curMs).toISOString()}</time></trkpt>`);
+      curMs += 1000;
+    }
+
+    const gpx = `<gpx version="1.1"><trk><name>Gondola Download</name><trkseg>${trkpts.join('')}</trkseg></trk></gpx>`;
+    const parsed = parseGpxXml(gpx, 'Whistler_Gondola.gpx');
+    expect(parsed).not.toBeNull();
+    // Only the real ski run should be counted; the downhill gondola download should not be a run
+    expect(parsed!.track.runs.length).toBe(1);
+    expect(parsed!.track.runs[0].topSpeedKmh).toBeGreaterThan(35);
+    const lastPts = parsed!.geometry.points.slice(-15);
+    expect(lastPts.some((p) => p[4] === 2)).toBe(true);
+  });
 });

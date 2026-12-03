@@ -143,6 +143,95 @@ interface ComputedMetricsResult {
   endTimeMs: number;
 }
 
+/**
+ * Reclassifies straight, constant-speed downhill aerial cable / gondola spans as lift (`segType = 2`).
+ */
+function reclassifyDownhillGondolas(
+  rawPts: RawTrackPoint[],
+  distM: Float64Array,
+  smoothSpeedKmh: Float64Array,
+  segType: Int8Array
+): void {
+  const n = rawPts.length;
+  let spanStart = -1;
+
+  const evaluateSpan = (a: number, b: number) => {
+    if (b - a < 10) return;
+
+    let pathDist = 0;
+    let sumSpd = 0;
+    const count = b - a + 1;
+    for (let k = a; k <= b; k++) {
+      if (k > a) pathDist += distM[k];
+      sumSpd += smoothSpeedKmh[k];
+    }
+    if (pathDist < 200.0) return;
+
+    const chord = haversineMeters(rawPts[a].lat, rawPts[a].lon, rawPts[b].lat, rawPts[b].lon);
+    const linearity = pathDist > 0 ? chord / pathDist : 0;
+    const meanSpd = sumSpd / count;
+    let varSum = 0;
+    for (let k = a; k <= b; k++) {
+      const diff = smoothSpeedKmh[k] - meanSpd;
+      varSum += diff * diff;
+    }
+    const cv = meanSpd > 0 ? Math.sqrt(varSum / count) / meanSpd : 1;
+
+    let hasLiftBefore = false;
+    for (let k = a - 1; k >= 0; k--) {
+      if (rawPts[k].segIndex !== rawPts[a].segIndex) break;
+      if (rawPts[a].timeMs - rawPts[k].timeMs > 20_000) break;
+      if (segType[k] === 2) {
+        hasLiftBefore = true;
+        break;
+      }
+    }
+
+    let hasLiftAfter = false;
+    for (let k = b + 1; k < n; k++) {
+      if (rawPts[k].segIndex !== rawPts[b].segIndex) break;
+      if (rawPts[k].timeMs - rawPts[b].timeMs > 20_000) break;
+      if (segType[k] === 2) {
+        hasLiftAfter = true;
+        break;
+      }
+    }
+
+    const isStandaloneGondola = pathDist >= 400.0 && linearity >= 0.995 && cv <= 0.07;
+    const isFlankedGondolaDip =
+      hasLiftBefore && hasLiftAfter && pathDist >= 200.0 && linearity >= 0.985 && cv <= 0.085;
+
+    if (isStandaloneGondola || isFlankedGondolaDip) {
+      for (let k = a; k <= b; k++) {
+        segType[k] = 2;
+      }
+    }
+  };
+
+  for (let i = 0; i < n; i++) {
+    const inSpeedBand = smoothSpeedKmh[i] >= 10.5 && smoothSpeedKmh[i] <= 24.5;
+    const contiguous =
+      spanStart !== -1 &&
+      rawPts[i].segIndex === rawPts[i - 1].segIndex &&
+      (rawPts[i].timeMs - rawPts[i - 1].timeMs) / 1000 <= 30.0;
+
+    if (inSpeedBand) {
+      if (spanStart === -1) {
+        spanStart = i;
+      } else if (!contiguous) {
+        evaluateSpan(spanStart, i - 1);
+        spanStart = i;
+      }
+    } else if (spanStart !== -1) {
+      evaluateSpan(spanStart, i - 1);
+      spanStart = -1;
+    }
+  }
+  if (spanStart !== -1) {
+    evaluateSpan(spanStart, n - 1);
+  }
+}
+
 function computeTrackMetrics(
   rawPts: RawTrackPoint[],
   applyOutlierCaps: boolean,
@@ -179,17 +268,49 @@ function computeTrackMetrics(
   const smoothSpeedKmh = new Float64Array(n);
   const smoothEle = new Float64Array(n);
 
-  // Smooth elevation (5-point window within segment)
+  // Gap-aware smooth elevation (5-point window within segment)
   for (let i = 0; i < n; i++) {
-    let sumE = 0;
-    let cntE = 0;
-    for (let j = Math.max(0, i - 2); j <= Math.min(n - 1, i + 2); j++) {
-      if (rawPts[j].segIndex === rawPts[i].segIndex && rawPts[j].ele > 0) {
+    let sumE = rawPts[i].ele > 0 ? rawPts[i].ele : 0;
+    let cntE = rawPts[i].ele > 0 ? 1 : 0;
+    for (let j = i - 1; j >= Math.max(0, i - 2); j--) {
+      const dt = (rawPts[j + 1].timeMs - rawPts[j].timeMs) / 1000;
+      const d = haversineMeters(rawPts[j].lat, rawPts[j].lon, rawPts[j + 1].lat, rawPts[j + 1].lon);
+      if (rawPts[j].segIndex !== rawPts[i].segIndex || dt > 45.0 || d > 80.0) break;
+      if (rawPts[j].ele > 0) {
         sumE += rawPts[j].ele;
         cntE++;
       }
     }
-    smoothEle[i] = cntE > 0 ? sumE / cntE : rawPts[i].ele;
+    for (let j = i + 1; j <= Math.min(n - 1, i + 2); j++) {
+      const dt = (rawPts[j].timeMs - rawPts[j - 1].timeMs) / 1000;
+      const d = haversineMeters(rawPts[j - 1].lat, rawPts[j - 1].lon, rawPts[j].lat, rawPts[j].lon);
+      if (rawPts[j].segIndex !== rawPts[i].segIndex || dt > 45.0 || d > 80.0) break;
+      if (rawPts[j].ele > 0) {
+        sumE += rawPts[j].ele;
+        cntE++;
+      }
+    }
+    smoothEle[i] =
+      cntE > 0
+        ? sumE / cntE
+        : rawPts[i].ele > 0
+        ? rawPts[i].ele
+        : i > 0 && smoothEle[i - 1] > 0
+        ? smoothEle[i - 1]
+        : 0;
+  }
+
+  if (applyOutlierCaps) {
+    let sMin = 99999;
+    let sMax = -99999;
+    for (let i = 0; i < n; i++) {
+      if (smoothEle[i] > 1 && smoothEle[i] < sMin) sMin = smoothEle[i];
+      if (smoothEle[i] > sMax) sMax = smoothEle[i];
+    }
+    if (sMin <= sMax) {
+      minEle = sMin;
+      maxEle = sMax;
+    }
   }
 
   for (let i = 1; i < n; i++) {
@@ -265,9 +386,7 @@ function computeTrackMetrics(
 
   // Segment classification & top speed detection
   const segType = new Int8Array(n);
-  let maxSpeedSmoothed = 0;
-  let maxSpeedRaw = 0;
-  let maxSpeedIdx = 0;
+  const gradeArr = new Float64Array(n);
 
   for (let i = 0; i < n; i++) {
     let l = i;
@@ -293,15 +412,25 @@ function computeTrackMetrics(
     let wDist = 0;
     for (let k = l + 1; k <= r; k++) wDist += distM[k];
     const grade = wDist > 20.0 ? dEle / wDist : 0;
+    gradeArr[i] = grade;
 
     if (dEle < -5.0) segType[i] = 1;
     else if (dEle > 5.0) segType[i] = 2;
     else segType[i] = i > 0 ? segType[i - 1] : 1;
+  }
 
+  if (applyOutlierCaps) {
+    reclassifyDownhillGondolas(rawPts, distM, smoothSpeedKmh, segType);
+  }
+
+  let maxSpeedSmoothed = 0;
+  let maxSpeedRaw = 0;
+  let maxSpeedIdx = 0;
+  for (let i = 0; i < n; i++) {
     const sl = Math.max(0, i - 4);
     const sr = Math.min(n - 1, i + 4);
     const isDescendingNow = applyOutlierCaps
-      ? smoothEle[sr] - smoothEle[sl] < -3.5 && grade <= -0.065
+      ? smoothEle[sr] - smoothEle[sl] < -3.5 && gradeArr[i] <= -0.065
       : smoothEle[sr] - smoothEle[sl] < -2.0;
 
     if (segType[i] === 1 && isDescendingNow) {

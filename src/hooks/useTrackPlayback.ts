@@ -148,7 +148,7 @@ export function useTrackPlayback({
   const playbackFrame = useMemo(() => {
     if (points.length === 0) return null;
     if (!isPlaying && !hasStarted && cameraMode === 'free') return null;
-    const lookAheadM = cameraMode === 'pov' ? 125 : 75;
+    const lookAheadM = cameraMode === 'pov' ? 85 : 75;
     return interpolateTrackAtTime(points, playbackTimeSec, lookAheadM);
   }, [points, playbackTimeSec, isPlaying, hasStarted, cameraMode]);
 

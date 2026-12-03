@@ -86,6 +86,9 @@ export function findRawRunIntervals(
   let runStartIdx = 0;
   let troughEle = smoothEle[0];
   let troughIdx = 0;
+  let liftStartMs = -1;
+  let pauseStartIdx = -1;
+  let troughBeforePauseIdx = 0;
 
   const finalizeCandidate = (rawStart: number, rawEnd: number) => {
     let s = rawStart;
@@ -115,11 +118,45 @@ export function findRawRunIntervals(
       peakIdx = i;
       troughEle = smoothEle[i];
       troughIdx = i;
+      liftStartMs = -1;
+      pauseStartIdx = -1;
+      troughBeforePauseIdx = i;
       continue;
     }
 
+    // Track prolonged stationary lodge pauses (>= 300s within 30m radius)
+    if (smoothSpeedKmh[i] < 2.5) {
+      if (pauseStartIdx === -1 || haversineChordMeters(rawPts[pauseStartIdx], rawPts[i]) > 30.0) {
+        pauseStartIdx = i;
+        troughBeforePauseIdx = troughIdx;
+      } else if (rawPts[i].timeMs - rawPts[pauseStartIdx].timeMs >= 300_000) {
+        if (inRun) {
+          const endAt = troughIdx > pauseStartIdx ? Math.min(troughBeforePauseIdx, pauseStartIdx) : troughIdx;
+          finalizeCandidate(runStartIdx, endAt);
+          inRun = false;
+        }
+        peakEle = smoothEle[i];
+        peakIdx = i;
+        troughEle = smoothEle[i];
+        troughIdx = i;
+        liftStartMs = -1;
+        pauseStartIdx = i;
+        troughBeforePauseIdx = i;
+        continue;
+      }
+    } else if (
+      smoothSpeedKmh[i] >= 3.5 ||
+      (pauseStartIdx !== -1 && haversineChordMeters(rawPts[pauseStartIdx], rawPts[i]) > 30.0)
+    ) {
+      pauseStartIdx = -1;
+    }
+
     if (!inRun) {
-      if (smoothEle[i] >= peakEle) {
+      if (segType[i] === 2) {
+        // Never anchor a ski run's start before or inside a lift / downhill gondola ride
+        peakEle = smoothEle[i];
+        peakIdx = i;
+      } else if (smoothEle[i] >= peakEle) {
         peakEle = smoothEle[i];
         peakIdx = i;
       } else if (peakEle - smoothEle[i] >= 35.0 && segType[i] === 1) {
@@ -127,18 +164,27 @@ export function findRawRunIntervals(
         runStartIdx = peakIdx;
         troughEle = smoothEle[i];
         troughIdx = i;
+        liftStartMs = -1;
       }
     } else {
-      if (smoothEle[i] < troughEle) {
-        troughEle = smoothEle[i];
-        troughIdx = i;
+      if (segType[i] !== 2) {
+        liftStartMs = -1;
+        if (smoothEle[i] < troughEle) {
+          troughEle = smoothEle[i];
+          troughIdx = i;
+        }
+      } else if (liftStartMs < 0) {
+        liftStartMs = rawPts[i].timeMs;
       }
+
       const climbedBack = smoothEle[i] - troughEle;
-      if (climbedBack >= 35.0 || (segType[i] === 2 && climbedBack >= 20.0)) {
+      const onLiftTooLong = liftStartMs >= 0 && rawPts[i].timeMs - liftStartMs >= 25_000;
+      if (climbedBack >= 35.0 || (segType[i] === 2 && climbedBack >= 20.0) || onLiftTooLong) {
         finalizeCandidate(runStartIdx, troughIdx);
         inRun = false;
         peakEle = smoothEle[i];
         peakIdx = i;
+        liftStartMs = -1;
       }
     }
   }
@@ -245,7 +291,13 @@ export function buildSkiRunSegments(
     const endAlt = smoothEle[e];
     const verticalDropM = Math.max(0, startAlt - endAlt);
     const distanceKm = distSumM / 1000;
-    if (distanceKm < 0.08 && verticalDropM < 30) continue;
+    const topSpeedKmh = smoothSpeedKmh[iv.topSpeedIdx] || 0;
+    const avgSpeedKmh = movingSec > 0 ? weightedSpeedSum / movingSec : 0;
+
+    if (distanceKm < 0.15 || verticalDropM < 30) continue;
+    if (topSpeedKmh < 15.0 || avgSpeedKmh < 6.0) continue;
+    const runChordM = haversineChordMeters(rawPts[s], rawPts[e]);
+    if (runChordM < 40.0 && distanceKm < 0.4 && topSpeedKmh < 20.0) continue;
 
     // Sustained pitch calculation using 2D horizontal distance directly
     const useShortWin = distSumM < 120.0;
@@ -295,8 +347,6 @@ export function buildSkiRunSegments(
     const startOff = rawPts[s].timeMs > startTimeMs ? Math.round((rawPts[s].timeMs - startTimeMs) / 1000) : 0;
     const endOff = rawPts[e].timeMs > startTimeMs ? Math.round((rawPts[e].timeMs - startTimeMs) / 1000) : startOff;
     const rawDuration = endOff > startOff ? endOff - startOff : Math.round(movingSec);
-    const topSpeedKmh = smoothSpeedKmh[iv.topSpeedIdx] || 0;
-    const avgSpeedKmh = movingSec > 0 ? weightedSpeedSum / movingSec : 0;
 
     runs.push({
       runNumber: runs.length + 1,
