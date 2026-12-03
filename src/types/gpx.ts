@@ -1,5 +1,7 @@
 export type UnitSystem = 'imperial' | 'metric';
 
+export type MapViewMode = '2d' | '3d';
+
 export type ColorMode =
   | 'speed-whistler'
   | 'speed-parkcity'
@@ -13,18 +15,71 @@ export type MapLayerId =
   | 'light-piste'
   | 'dark-alpine';
 
+export type SortByOption =
+  | 'days'
+  | 'vertical'
+  | 'distance'
+  | 'topSpeed'
+  | 'date'
+  | 'runs';
+
+export type SkiRunDifficulty = 'green' | 'blue' | 'black' | 'double-black';
+
+export type DifficultySource = 'official' | 'official-glade' | 'calculated';
+
+export interface ResortPisteWay {
+  name: string;
+  difficulty: SkiRunDifficulty | null;
+  isGlade: boolean;
+  isArea: boolean;
+  bounds: [[number, number], [number, number]];
+  coords: [number, number][];
+}
+
 /**
  * Compact point tuple:
  * [0] lat (deg)
  * [1] lon (deg)
  * [2] elevation (meters)
  * [3] speed (km/h)
- * [4] segmentType (1 = Downhill Ski Run, 2 = Chairlift / Uphill, 0 = Transition)
+ * [4] segmentType (1 = Downhill Ski Run, 2 = Chairlift / Uphill, 0 = Transition, -1 = Track/Pause Break)
  * [5] timeOffsetSec (seconds since track start)
  */
 export type CompactPoint = [number, number, number, number, number, number];
 
-export interface SkiTrackUnfilteredData {
+export interface SkiRunSegment {
+  runNumber: number;
+  startIdx: number;
+  endIdx: number;
+  startTimeOffsetSec: number;
+  endTimeOffsetSec: number;
+  durationSec: number;
+  startClockTime: string;
+  distanceKm: number;
+  verticalDropM: number;
+  startAltitudeM: number;
+  endAltitudeM: number;
+  topSpeedKmh: number;
+  avgSpeedKmh: number;
+  avgGradePct: number;
+  maxGradePct: number;
+  difficulty: SkiRunDifficulty;
+  difficultySource: DifficultySource;
+  trailNames?: string[];
+  offPistePct?: number;
+  isGlade?: boolean;
+  bounds: [[number, number], [number, number]];
+  topSpeedPoint: [number, number, number];
+}
+
+export interface SpeedZoneBreakdown {
+  slow: number;
+  cruise: number;
+  fast: number;
+  charge: number;
+}
+
+export interface SkiTrackUnfilteredSummary {
   center: [number, number];
   bounds: [[number, number], [number, number]];
   durationSec: number;
@@ -41,7 +96,14 @@ export interface SkiTrackUnfilteredData {
   runCount: number;
   rawPointCount: number;
   topSpeedPoint: [number, number, number];
+  runs: SkiRunSegment[];
+  speedZones: SpeedZoneBreakdown;
+}
+
+export interface TrackGeometryPayload {
+  id: string;
   points: CompactPoint[];
+  unfilteredPoints?: CompactPoint[];
 }
 
 export interface SkiTrackDataset {
@@ -57,6 +119,7 @@ export interface SkiTrackDataset {
   season: string;
   date: string;
   startTimeMs: number;
+  localOffsetMin?: number;
   durationSec: number;
   movingTimeSec: number;
   isDuplicate: boolean;
@@ -75,18 +138,32 @@ export interface SkiTrackDataset {
   runCount: number;
   rawPointCount: number;
   topSpeedPoint: [number, number, number];
-  points: CompactPoint[];
-  filteredPointsRemoved?: number;
-  unfiltered?: SkiTrackUnfilteredData;
+  runs: SkiRunSegment[];
+  speedZones: SpeedZoneBreakdown;
+  filteredPointsRemoved: number;
+  glitchPointsRemoved: number;
+  vehiclePointsRemoved: number;
+  unfiltered?: SkiTrackUnfilteredSummary;
+  points?: CompactPoint[];
+  unfilteredPoints?: CompactPoint[];
 }
 
-export function getEffectiveTrack(track: SkiTrackDataset, useUnfiltered: boolean): SkiTrackDataset {
+export function getEffectiveTrack(
+  track: SkiTrackDataset,
+  useUnfiltered: boolean,
+  geometry?: TrackGeometryPayload | null
+): SkiTrackDataset {
+  const basePoints = geometry?.points ?? track.points;
+  const rawPoints = geometry?.unfilteredPoints ?? track.unfilteredPoints;
+
   if (!useUnfiltered || !track.unfiltered) {
-    return track;
+    return basePoints !== track.points ? { ...track, points: basePoints } : track;
   }
+
   return {
     ...track,
     ...track.unfiltered,
+    points: rawPoints ?? basePoints
   };
 }
 
@@ -100,6 +177,7 @@ export interface ResortCluster {
   bounds: [[number, number], [number, number]];
   tracks: SkiTrackDataset[];
   totalDays: number;
+  totalSessions: number;
   totalDistanceKm: number;
   skiDistanceKm: number;
   topSpeedKmh: number;
@@ -119,6 +197,8 @@ export interface FilterState {
   minDistanceKm: number;
   deduplicate: boolean;
   hideChairlifts: boolean;
+  useUnfiltered: boolean;
+  sortBy: SortByOption;
 }
 
 export interface ReferenceImage {
@@ -128,10 +208,4 @@ export interface ReferenceImage {
   season: string;
   category: string;
   path: string;
-}
-
-declare global {
-  interface Window {
-    PRELOADED_SKI_TRACKS?: SkiTrackDataset[];
-  }
 }

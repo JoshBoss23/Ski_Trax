@@ -1,0 +1,122 @@
+{
+  "resorts": [
+    { "id": "whistler", "name": "Whistler Blackcomb", "state": "BC", "country": "Canada", "region": "Pacific Northwest", "lat": 50.095, "lon": -122.935, "radiusKm": 11.0 },
+    { "id": "hunter", "name": "Hunter Mountain", "state": "NY", "country": "USA", "region": "Northeast", "lat": 42.198, "lon": -74.222, "radiusKm": 6.0 },
+    { "id": "mammoth", "name": "Mammoth Mountain", "state": "CA", "country": "USA", "region": "West / Sierra", "lat": 37.642, "lon": -119.018, "radiusKm": 8.5 },
+    { "id": "blue-mtn", "name": "Blue Mountain Resort", "state": "PA", "country": "USA", "region": "Mid-Atlantic", "lat": 40.812, "lon": -75.515, "radiusKm": 5.0 },
+    { "id": "timberline-wv", "name": "Timberline Mountain", "state": "WV", "country": "USA", "region": "Mid-Atlantic", "lat": 39.035, "lon": -79.392, "radiusKm": 4.5 },
+    { "id": "canaan-valley", "name": "Canaan Valley Resort", "state": "WV", "country": "USA", "region": "Mid-Atlantic", "lat": 39.000, "lon": -79.435, "radiusKm": 4.5 },
+    { "id": "stratton", "name": "Stratton Mountain", "state": "VT", "country": "USA", "region": "Northeast", "lat": 43.105, "lon": -72.915, "radiusKm": 6.5 },
+    { "id": "mt-bachelor", "name": "Mt. Bachelor", "state": "OR", "country": "USA", "region": "Pacific Northwest", "lat": 43.988, "lon": -121.688, "radiusKm": 7.5 },
+    { "id": "sugarbush", "name": "Sugarbush Resort", "state": "VT", "country": "USA", "region": "Northeast", "lat": 44.145, "lon": -72.908, "radiusKm": 7.5 },
+    { "id": "camelback", "name": "Camelback Mountain", "state": "PA", "country": "USA", "region": "Mid-Atlantic", "lat": 41.048, "lon": -75.352, "radiusKm": 5.0 },
+    { "id": "breckenridge", "name": "Breckenridge", "state": "CO", "country": "USA", "region": "Rockies", "lat": 39.475, "lon": -106.078, "radiusKm": 7.5 },
+    { "id": "vail", "name": "Vail Ski Resort", "state": "CO", "country": "USA", "region": "Rockies", "lat": 39.606, "lon": -106.355, "radiusKm": 7.5 },
+    { "id": "elk-mtn", "name": "Elk Mountain", "state": "PA", "country": "USA", "region": "Mid-Atlantic", "lat": 41.720, "lon": -75.558, "radiusKm": 3.5 },
+    { "id": "park-city", "name": "Park City Mountain", "state": "UT", "country": "USA", "region": "Rockies", "lat": 40.652, "lon": -111.540, "radiusKm": 9.5 },
+    { "id": "snowbasin", "name": "Snowbasin Resort", "state": "UT", "country": "USA", "region": "Rockies", "lat": 41.194, "lon": -111.872, "radiusKm": 4.8 },
+    { "id": "smugglers-notch", "name": "Smugglers' Notch", "state": "VT", "country": "USA", "region": "Northeast", "lat": 44.573, "lon": -72.776, "radiusKm": 6.5 },
+    { "id": "killington", "name": "Killington Resort", "state": "VT", "country": "USA", "region": "Northeast", "lat": 43.615, "lon": -72.808, "radiusKm": 8.0 },
+    { "id": "keystone", "name": "Keystone Resort", "state": "CO", "country": "USA", "region": "Rockies", "lat": 39.580, "lon": -105.925, "radiusKm": 8.0 },
+    { "id": "heavenly", "name": "Heavenly Mountain", "state": "CA/NV", "country": "USA", "region": "West / Sierra", "lat": 38.928, "lon": -119.915, "radiusKm": 8.0 },
+    { "id": "northstar", "name": "Northstar California", "state": "CA", "country": "USA", "region": "West / Sierra", "lat": 39.262, "lon": -120.125, "radiusKm": 7.0 }
+  ],
+  "referenceImages": [
+    {
+      "id": "whistler-sat-labels",
+      "title": "Whistler Blackcomb — Satellite + Labels",
+      "resortName": "Whistler Blackcomb",
+      "season": "2023/2024",
+      "category": "Satellite Hybrid",
+      "path": "./Data_and_images/2024/Whistler_All_Days_Satellite_Labels.png"
+    },
+    {
+      "id": "whistler-terrain",
+      "title": "Whistler Blackcomb — Topo Terrain & Pistes",
+      "resortName": "Whistler Blackcomb",
+      "season": "2023/2024",
+      "category": "Terrain Map",
+      "path": "./Data_and_images/2024/Whistler_All_Days_Map_Terrain.png"
+    },
+    {
+      "id": "whistler-sat",
+      "title": "Whistler Blackcomb — Pure Satellite",
+      "resortName": "Whistler Blackcomb",
+      "season": "2023/2024",
+      "category": "Satellite",
+      "path": "./Data_and_images/2024/Whistler_All_Days_Satellite.png"
+    },
+    {
+      "id": "whistler-map",
+      "title": "Whistler Blackcomb — Vector Piste Map",
+      "resortName": "Whistler Blackcomb",
+      "season": "2023/2024",
+      "category": "Standard Map",
+      "path": "./Data_and_images/2024/Whistler_All_Days_Map.png"
+    },
+    {
+      "id": "hunter-terrain",
+      "title": "Hunter Mountain — Terrain & Trails",
+      "resortName": "Hunter Mountain",
+      "season": "2023/2024",
+      "category": "Terrain Map",
+      "path": "./Data_and_images/2024/Hunter_All_Days_Map_Terrain.png"
+    },
+    {
+      "id": "hunter-sat-labels",
+      "title": "Hunter Mountain — Satellite + Labels",
+      "resortName": "Hunter Mountain",
+      "season": "2023/2024",
+      "category": "Satellite Hybrid",
+      "path": "./Data_and_images/2024/Hunter_All_Days_Satellite_Labels.png"
+    },
+    {
+      "id": "hunter-sat",
+      "title": "Hunter Mountain — Pure Satellite",
+      "resortName": "Hunter Mountain",
+      "season": "2023/2024",
+      "category": "Satellite",
+      "path": "./Data_and_images/2024/Hunter_All_Days_Satellite.png"
+    },
+    {
+      "id": "hunter-map",
+      "title": "Hunter Mountain — Standard Map",
+      "resortName": "Hunter Mountain",
+      "season": "2023/2024",
+      "category": "Standard Map",
+      "path": "./Data_and_images/2024/Hunter_All_Days_Map.png"
+    },
+    {
+      "id": "park-city-map",
+      "title": "Park City Mountain — Full Resort Satellite + Pistes",
+      "resortName": "Park City Mountain",
+      "season": "2021/2022",
+      "category": "Satellite Hybrid",
+      "path": "./Data_and_images/2022-Park-City-Map.png"
+    },
+    {
+      "id": "park-city-zoom",
+      "title": "Park City Mountain — Canyons & Peaks Detail",
+      "resortName": "Park City Mountain",
+      "season": "2021/2022",
+      "category": "Satellite",
+      "path": "./Data_and_images/2022-Park-City.png"
+    },
+    {
+      "id": "snowbasin-2022",
+      "title": "Snowbasin Resort — Speed Heatmap Tracks",
+      "resortName": "Snowbasin Resort",
+      "season": "2021/2022",
+      "category": "Satellite",
+      "path": "./Data_and_images/2022-Snowbasin.png"
+    },
+    {
+      "id": "smugglers-notch-2022",
+      "title": "Smugglers' Notch — 3-Peak GPS Paths",
+      "resortName": "Smugglers' Notch",
+      "season": "2021/2022",
+      "category": "Satellite",
+      "path": "./Data_and_images/2022-Smugglers-Notch.png"
+    }
+  ]
+}

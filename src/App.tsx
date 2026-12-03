@@ -1,19 +1,26 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ColorMode,
   CompactPoint,
   FilterState,
   MapLayerId,
+  MapViewMode,
+  ResortPisteWay,
   SkiTrackDataset,
-  UnitSystem
+  TrackGeometryPayload,
+  UnitSystem,
+  getEffectiveTrack
 } from './types/gpx';
 import { buildResortClusters } from './utils/resorts';
-import { parseGpxXml } from './utils/gpxParser';
+import { matchResortForGpx, parseGpxXml } from './utils/gpxParser';
 import { HeaderBar } from './components/HeaderBar';
 import { FilterSidebar } from './components/FilterSidebar';
 import { MapCanvas } from './components/MapCanvas';
+import { Map3DCanvas } from './components/Map3DCanvas';
 import { ElevationProfile } from './components/ElevationProfile';
 import { ReferenceGalleryModal } from './components/ReferenceGalleryModal';
+import { AnalyticsModal } from './components/AnalyticsModal';
+import { useTrackPlayback } from './hooks/useTrackPlayback';
 
 const INITIAL_FILTERS: FilterState = {
   search: '',
@@ -23,22 +30,106 @@ const INITIAL_FILTERS: FilterState = {
   minTopSpeedKmh: 0,
   minDistanceKm: 0,
   deduplicate: true,
-  hideChairlifts: false
+  hideChairlifts: false,
+  useUnfiltered: false,
+  sortBy: 'days'
 };
 
+function readStoredPref<T extends string>(key: string, fallback: T, allowed: readonly T[]): T {
+  try {
+    const val = localStorage.getItem(key) as T | null;
+    if (val && allowed.includes(val)) return val;
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
+}
+
 export const App: React.FC = () => {
-  const [tracks, setTracks] = useState<SkiTrackDataset[]>(() => window.PRELOADED_SKI_TRACKS || []);
+  const [tracks, setTracks] = useState<SkiTrackDataset[]>([]);
+  const [indexLoading, setIndexLoading] = useState<boolean>(true);
+  const [indexError, setIndexError] = useState<string | null>(null);
+  const [geometryCache, setGeometryCache] = useState<Record<string, TrackGeometryPayload>>({});
+  const [loadingGeometry, setLoadingGeometry] = useState<boolean>(false);
+
   const [filters, setFilters] = useState<FilterState>(INITIAL_FILTERS);
   const [selectedResortId, setSelectedResortId] = useState<string | null>(null);
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
-  const [colorMode, setColorMode] = useState<ColorMode>('speed-whistler');
-  const [mapLayer, setMapLayer] = useState<MapLayerId>('satellite-hybrid');
+  const [selectedRunNumber, setSelectedRunNumber] = useState<number | null>(null);
+
+  const [mapViewMode, setMapViewMode] = useState<MapViewMode>(() =>
+    readStoredPref('skitrax.viewMode', '2d', ['2d', '3d'] as const)
+  );
+  const [colorMode, setColorMode] = useState<ColorMode>(() =>
+    readStoredPref(
+      'skitrax.colorMode',
+      'speed-whistler',
+      ['speed-whistler', 'speed-parkcity', 'elevation', 'activity', 'session'] as const
+    )
+  );
+  const [mapLayer, setMapLayer] = useState<MapLayerId>(() =>
+    readStoredPref(
+      'skitrax.mapLayer',
+      'satellite-hybrid',
+      ['satellite-hybrid', 'topo-terrain', 'light-piste', 'dark-alpine'] as const
+    )
+  );
+  const [units, setUnits] = useState<UnitSystem>(() =>
+    readStoredPref('skitrax.units', 'imperial', ['imperial', 'metric'] as const)
+  );
   const [showPisteOverlay, setShowPisteOverlay] = useState<boolean>(true);
-  const [units, setUnits] = useState<UnitSystem>('imperial');
+
   const [hoveredPoint, setHoveredPoint] = useState<CompactPoint | null>(null);
   const [isGalleryOpen, setIsGalleryOpen] = useState<boolean>(false);
+  const [isAnalyticsOpen, setIsAnalyticsOpen] = useState<boolean>(false);
   const [isDraggingOver, setIsDraggingOver] = useState<boolean>(false);
-  const [uploadToast, setUploadToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
+
+  const dragCounterRef = useRef<number>(0);
+  const inflightIdsRef = useRef<Set<string>>(new Set());
+
+  // Persist user preferences
+  useEffect(() => {
+    try {
+      localStorage.setItem('skitrax.viewMode', mapViewMode);
+      localStorage.setItem('skitrax.colorMode', colorMode);
+      localStorage.setItem('skitrax.mapLayer', mapLayer);
+      localStorage.setItem('skitrax.units', units);
+    } catch {
+      // ignore
+    }
+  }, [mapViewMode, colorMode, mapLayer, units]);
+
+  const showToast = useCallback((text: string, isError = false) => {
+    setToast({ text, isError });
+    setTimeout(() => setToast(null), 4500);
+  }, []);
+
+  // Load lightweight tracks index on mount
+  useEffect(() => {
+    let cancelled = false;
+    setIndexLoading(true);
+    fetch('./data/tracks-index.json')
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then((data: SkiTrackDataset[]) => {
+        if (!cancelled) {
+          setTracks(data);
+          setIndexLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setIndexError(err instanceof Error ? err.message : 'Failed to load tracks-index.json');
+          setIndexLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const updateFilters = useCallback((partial: Partial<FilterState>) => {
     setFilters((prev) => ({ ...prev, ...partial }));
@@ -48,10 +139,15 @@ export const App: React.FC = () => {
     setFilters(INITIAL_FILTERS);
   }, []);
 
-  // Filter tracks based on current filter state
+  // Apply Filtered vs Raw effective stats + cached geometry
+  const effectiveTracks = useMemo(
+    () => tracks.map((t) => getEffectiveTrack(t, filters.useUnfiltered, geometryCache[t.id])),
+    [tracks, filters.useUnfiltered, geometryCache]
+  );
+
   const filteredTracks = useMemo(() => {
     const q = filters.search.trim().toLowerCase();
-    return tracks.filter((t) => {
+    return effectiveTracks.filter((t) => {
       if (filters.deduplicate && t.isDuplicate) return false;
       if (filters.season !== 'all' && t.season !== filters.season) return false;
       if (filters.region !== 'all' && t.resortRegion !== filters.region) return false;
@@ -64,10 +160,24 @@ export const App: React.FC = () => {
       }
       return true;
     });
-  }, [tracks, filters]);
+  }, [effectiveTracks, filters]);
 
-  // Group filtered tracks into Resort Location Clusters
-  const clusters = useMemo(() => buildResortClusters(filteredTracks), [filteredTracks]);
+  const clusters = useMemo(
+    () => buildResortClusters(filteredTracks, filters.sortBy),
+    [filteredTracks, filters.sortBy]
+  );
+
+  // Clear stale selections if filters exclude the selected resort or track
+  useEffect(() => {
+    if (selectedResortId && !clusters.some((c) => c.resortId === selectedResortId)) {
+      setSelectedResortId(null);
+      setSelectedTrackId(null);
+      setSelectedRunNumber(null);
+    } else if (selectedTrackId && !filteredTracks.some((t) => t.id === selectedTrackId)) {
+      setSelectedTrackId(null);
+      setSelectedRunNumber(null);
+    }
+  }, [clusters, filteredTracks, selectedResortId, selectedTrackId]);
 
   const selectedResort = useMemo(
     () => (selectedResortId ? clusters.find((c) => c.resortId === selectedResortId) || null : null),
@@ -79,28 +189,134 @@ export const App: React.FC = () => {
     [filteredTracks, selectedTrackId]
   );
 
-  // Handle GPX file upload / drag-and-drop
-  const handleUploadFiles = useCallback(async (fileList: FileList) => {
-    const newTracks: SkiTrackDataset[] = [];
-    for (let i = 0; i < fileList.length; i++) {
-      const file = fileList[i];
-      if (!file.name.toLowerCase().endsWith('.gpx')) continue;
-      const text = await file.text();
-      const parsed = parseGpxXml(text, file.name, 'user-gpx');
-      if (parsed) newTracks.push(parsed);
-    }
+  const activeTrack = useMemo(
+    () => selectedTrack || (selectedResort?.tracks[selectedResort.tracks.length - 1] ?? null),
+    [selectedTrack, selectedResort]
+  );
 
-    if (newTracks.length > 0) {
-      setTracks((prev) => [...newTracks, ...prev]);
-      const first = newTracks[0];
-      setSelectedResortId(first.resortId);
-      setSelectedTrackId(first.id);
-      setUploadToast(`Imported ${newTracks.length} GPX file(s) — zoomed to ${first.resortName}`);
-      setTimeout(() => setUploadToast(null), 4500);
-    }
+  const selectedRun = useMemo(() => {
+    if (selectedRunNumber === null) return null;
+    return activeTrack?.runs.find((r) => r.runNumber === selectedRunNumber) || null;
+  }, [activeTrack, selectedRunNumber]);
+
+  const playback = useTrackPlayback({
+    activeTrack,
+    activeRun: selectedRun,
+    useUnfiltered: filters.useUnfiltered,
+    mapViewMode,
+    onChangeMapViewMode: setMapViewMode
+  });
+
+  // Lazy-load point geometry for tracks in the focused resort or selected track
+  useEffect(() => {
+    const neededTracks = selectedTrack
+      ? [selectedTrack]
+      : selectedResort
+      ? selectedResort.tracks
+      : [];
+
+    const missingIds = neededTracks
+      .map((t) => t.id)
+      .filter(
+        (id) => !geometryCache[id] && !inflightIdsRef.current.has(id) && !id.startsWith('user-gpx-')
+      );
+
+    if (missingIds.length === 0) return;
+
+    missingIds.forEach((id) => inflightIdsRef.current.add(id));
+    setLoadingGeometry(true);
+
+    Promise.all(
+      missingIds.map(async (id) => {
+        try {
+          const res = await fetch(`./data/tracks/${id}.json`);
+          if (!res.ok) return null;
+          const payload = (await res.json()) as TrackGeometryPayload;
+          return payload;
+        } catch {
+          return null;
+        } finally {
+          inflightIdsRef.current.delete(id);
+        }
+      })
+    ).then((results) => {
+      const additions: Record<string, TrackGeometryPayload> = {};
+      for (const r of results) {
+        if (r) additions[r.id] = r;
+      }
+      if (Object.keys(additions).length > 0) {
+        setGeometryCache((prev) => ({ ...prev, ...additions }));
+      }
+      setLoadingGeometry(false);
+    });
+  }, [selectedResort, selectedTrack, geometryCache]);
+
+  const handleSelectResort = useCallback((resortId: string | null) => {
+    setSelectedResortId(resortId);
+    setSelectedRunNumber(null);
   }, []);
 
+  const handleSelectTrack = useCallback((trackId: string | null) => {
+    setSelectedTrackId(trackId);
+    setSelectedRunNumber(null);
+  }, []);
+
+  // Handle GPX file upload / drag-and-drop
+  const handleUploadFiles = useCallback(
+    async (fileList: FileList) => {
+      const newTracks: SkiTrackDataset[] = [];
+      const newGeom: Record<string, TrackGeometryPayload> = {};
+      let skippedCount = 0;
+
+      for (let i = 0; i < fileList.length; i++) {
+        const file = fileList[i];
+        if (!file.name.toLowerCase().endsWith('.gpx')) {
+          skippedCount++;
+          continue;
+        }
+        const text = await file.text();
+        let pistes: ResortPisteWay[] | undefined;
+        const matched = matchResortForGpx(text);
+        if (matched) {
+          try {
+            const resp = await fetch(`./data/pistes/${matched.id}.json`);
+            if (resp.ok) {
+              pistes = (await resp.json()) as ResortPisteWay[];
+            }
+          } catch {
+            // ignore missing piste cache
+          }
+        }
+        const parsed = parseGpxXml(text, file.name, { idPrefix: 'user-gpx', pistes });
+        if (parsed) {
+          newTracks.push(parsed.track);
+          newGeom[parsed.track.id] = parsed.geometry;
+        } else {
+          skippedCount++;
+        }
+      }
+
+      if (newTracks.length > 0) {
+        setGeometryCache((prev) => ({ ...prev, ...newGeom }));
+        setTracks((prev) => [...newTracks, ...prev]);
+        const first = newTracks[0];
+        setSelectedResortId(first.resortId);
+        setSelectedTrackId(first.id);
+        setSelectedRunNumber(null);
+        showToast(
+          `Imported ${newTracks.length} GPX file(s) — zoomed to ${first.resortName}${
+            skippedCount > 0 ? ` (${skippedCount} invalid/non-GPX skipped)` : ''
+          }`
+        );
+      } else if (skippedCount > 0) {
+        showToast('Could not parse valid GPX track points (< 5 trkpts or invalid XML).', true);
+      }
+    },
+    [showToast]
+  );
+
   const handleResetOverview = useCallback(() => {
+    setSelectedRunNumber(null);
     setSelectedTrackId(null);
     setSelectedResortId(null);
     if (filters.resortId !== 'all') {
@@ -114,6 +330,7 @@ export const App: React.FC = () => {
         (c) => c.resortName.toLowerCase() === resortName.toLowerCase()
       );
       if (target) {
+        setSelectedRunNumber(null);
         setSelectedTrackId(null);
         setSelectedResortId(target.resortId);
       }
@@ -121,18 +338,68 @@ export const App: React.FC = () => {
     [clusters]
   );
 
+  const handleJumpToRun = useCallback((resortId: string, trackId: string, runNumber: number) => {
+    setSelectedResortId(resortId);
+    setSelectedTrackId(trackId);
+    setSelectedRunNumber(runNumber);
+  }, []);
+
+  const handleStartRunPov = useCallback(
+    (runNumber: number) => {
+      if (selectedRunNumber === runNumber) {
+        playback.startPovReplay('pov');
+      } else {
+        playback.queueAutoPovOnNextRun('pov');
+        setSelectedRunNumber(runNumber);
+      }
+    },
+    [selectedRunNumber, playback]
+  );
+
+  const effectiveHoveredPoint = hoveredPoint ?? playback.playbackFrame?.compactPoint ?? null;
+
+  const sharedMapProps = {
+    clusters,
+    visibleTracks: filteredTracks,
+    selectedResort,
+    selectedTrack,
+    selectedRun,
+    onSelectResort: handleSelectResort,
+    onSelectTrack: handleSelectTrack,
+    mapViewMode,
+    onChangeMapViewMode: setMapViewMode,
+    colorMode,
+    onChangeColorMode: setColorMode,
+    mapLayer,
+    onChangeMapLayer: setMapLayer,
+    showPisteOverlay,
+    onTogglePisteOverlay: () => setShowPisteOverlay((v) => !v),
+    hideChairlifts: filters.hideChairlifts,
+    onToggleChairlifts: () => updateFilters({ hideChairlifts: !filters.hideChairlifts }),
+    hoveredPoint: effectiveHoveredPoint,
+    units,
+    isLoadingGeometry: loadingGeometry
+  };
+
   return (
     <div
       className="app-shell"
-      onDragOver={(e) => {
+      onDragEnter={(e) => {
         e.preventDefault();
+        dragCounterRef.current += 1;
         setIsDraggingOver(true);
       }}
+      onDragOver={(e) => {
+        e.preventDefault();
+      }}
       onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setIsDraggingOver(false);
+        e.preventDefault();
+        dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+        if (dragCounterRef.current === 0) setIsDraggingOver(false);
       }}
       onDrop={(e) => {
         e.preventDefault();
+        dragCounterRef.current = 0;
         setIsDraggingOver(false);
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
           handleUploadFiles(e.dataTransfer.files);
@@ -145,58 +412,73 @@ export const App: React.FC = () => {
         selectedResort={selectedResort}
         selectedTrack={selectedTrack}
         units={units}
+        useUnfiltered={filters.useUnfiltered}
         onToggleUnits={() => setUnits((u) => (u === 'imperial' ? 'metric' : 'imperial'))}
         onResetOverview={handleResetOverview}
+        onOpenAnalytics={() => setIsAnalyticsOpen(true)}
         onOpenGallery={() => setIsGalleryOpen(true)}
         onUploadFiles={handleUploadFiles}
       />
 
-      <div className="main-workspace">
-        <FilterSidebar
-          allTracks={tracks.filter((t) => !filters.deduplicate || !t.isDuplicate)}
-          filteredTracks={filteredTracks}
-          clusters={clusters}
-          filters={filters}
-          onChangeFilters={updateFilters}
-          onResetFilters={resetFilters}
-          selectedResortId={selectedResortId}
-          selectedTrackId={selectedTrackId}
-          onSelectResort={setSelectedResortId}
-          onSelectTrack={setSelectedTrackId}
-          units={units}
-        />
-
-        <div className="map-and-drawer-column">
-          <MapCanvas
-            clusters={clusters}
-            visibleTracks={filteredTracks}
-            selectedResort={selectedResort}
-            selectedTrack={selectedTrack}
-            onSelectResort={setSelectedResortId}
-            onSelectTrack={setSelectedTrackId}
-            colorMode={colorMode}
-            onChangeColorMode={setColorMode}
-            mapLayer={mapLayer}
-            onChangeMapLayer={setMapLayer}
-            showPisteOverlay={showPisteOverlay}
-            onTogglePisteOverlay={() => setShowPisteOverlay((v) => !v)}
-            hideChairlifts={filters.hideChairlifts}
-            onToggleChairlifts={() =>
-              updateFilters({ hideChairlifts: !filters.hideChairlifts })
-            }
-            hoveredPoint={hoveredPoint}
-            units={units}
-          />
-
-          <ElevationProfile
-            selectedTrack={selectedTrack}
-            selectedResort={selectedResort}
-            onSelectTrack={setSelectedTrackId}
-            onHoverPoint={setHoveredPoint}
-            units={units}
-          />
+      {indexLoading ? (
+        <div className="app-loading-state">
+          <div className="loading-spinner" />
+          <p>Loading Ski Trax GPS Telemetry Dataset...</p>
         </div>
-      </div>
+      ) : indexError ? (
+        <div className="app-loading-state error">
+          <h3>Failed to load dataset</h3>
+          <p>{indexError}</p>
+          <p className="modal-subtitle">Run <code>npm run build:data</code> to generate tracks-index.json.</p>
+        </div>
+      ) : (
+        <div className="main-workspace">
+          <FilterSidebar
+            allTracks={effectiveTracks.filter((t) => !filters.deduplicate || !t.isDuplicate)}
+            filteredTracks={filteredTracks}
+            clusters={clusters}
+            filters={filters}
+            onChangeFilters={updateFilters}
+            onResetFilters={resetFilters}
+            selectedResortId={selectedResortId}
+            selectedTrackId={selectedTrackId}
+            onSelectResort={handleSelectResort}
+            onSelectTrack={handleSelectTrack}
+            units={units}
+          />
+
+          <div className="map-and-drawer-column">
+            {mapViewMode === '3d' ? (
+              <Map3DCanvas {...sharedMapProps} hoveredPoint={hoveredPoint} playback={playback} />
+            ) : (
+              <MapCanvas {...sharedMapProps} />
+            )}
+
+            <ElevationProfile
+              selectedTrack={selectedTrack}
+              selectedResort={selectedResort}
+              selectedRunNumber={selectedRunNumber}
+              onSelectTrack={handleSelectTrack}
+              onSelectRun={setSelectedRunNumber}
+              onStartRunPov={handleStartRunPov}
+              onHoverPoint={setHoveredPoint}
+              playback={playback}
+              useUnfiltered={filters.useUnfiltered}
+              units={units}
+            />
+          </div>
+        </div>
+      )}
+
+      <AnalyticsModal
+        isOpen={isAnalyticsOpen}
+        onClose={() => setIsAnalyticsOpen(false)}
+        tracks={filteredTracks}
+        useUnfiltered={filters.useUnfiltered}
+        units={units}
+        onJumpToResort={handleSelectResort}
+        onJumpToRun={handleJumpToRun}
+      />
 
       <ReferenceGalleryModal
         isOpen={isGalleryOpen}
@@ -213,7 +495,9 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {uploadToast && <div className="toast-banner">{uploadToast}</div>}
+      {toast && (
+        <div className={`toast-banner ${toast.isError ? 'error' : ''}`}>{toast.text}</div>
+      )}
     </div>
   );
 };

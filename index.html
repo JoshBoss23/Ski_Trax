@@ -11,38 +11,9 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
-    <!-- Leaflet 1.9.4 CSS -->
-    <link
-      rel="stylesheet"
-      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
-      crossorigin=""
-    />
-    <!-- App Stylesheet -->
-    <link rel="stylesheet" href="./src/styles.css" />
   </head>
   <body>
     <div id="root"></div>
-
-    <!-- Pre-compiled GPX Dataset from Data_and_images/ (58 tracks across 20 ski resorts) -->
-    <script src="./public/data/preloaded-tracks.js"></script>
-
-    <!-- Leaflet & React 18 Production Runtime -->
-    <script
-      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
-      crossorigin=""
-    ></script>
-    <script
-      crossorigin
-      src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"
-    ></script>
-    <script
-      crossorigin
-      src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"
-    ></script>
-
-    <!-- Ski Trax Application -->
-    <script src="./public/app.js"></script>
+    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

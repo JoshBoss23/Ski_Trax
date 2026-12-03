@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { REFERENCE_IMAGES } from '../utils/resorts';
 
 interface ReferenceGalleryModalProps {
@@ -14,6 +14,27 @@ export const ReferenceGalleryModal: React.FC<ReferenceGalleryModalProps> = ({
 }) => {
   const [selectedImgId, setSelectedImgId] = useState<string>(REFERENCE_IMAGES[0].id);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const curIdx = REFERENCE_IMAGES.findIndex((img) => img.id === selectedImgId);
+        const nextIdx = (curIdx + 1) % REFERENCE_IMAGES.length;
+        setSelectedImgId(REFERENCE_IMAGES[nextIdx].id);
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const curIdx = REFERENCE_IMAGES.findIndex((img) => img.id === selectedImgId);
+        const prevIdx = (curIdx - 1 + REFERENCE_IMAGES.length) % REFERENCE_IMAGES.length;
+        setSelectedImgId(REFERENCE_IMAGES[prevIdx].id);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, selectedImgId, onClose]);
+
   if (!isOpen) return null;
 
   const activeImg = REFERENCE_IMAGES.find((img) => img.id === selectedImgId) || REFERENCE_IMAGES[0];
@@ -25,7 +46,7 @@ export const ReferenceGalleryModal: React.FC<ReferenceGalleryModalProps> = ({
           <div>
             <h3>Reference Track Map Snapshots (from Data_and_images)</h3>
             <p className="modal-subtitle">
-              Compare original static track renders with the interactive live GPS telemetry map
+              Compare original static track renders with the interactive live GPS telemetry map (Use ↑ / ↓ keys to browse, Esc to close)
             </p>
           </div>
           <div className="modal-header-actions">

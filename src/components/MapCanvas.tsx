@@ -1,28 +1,34 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   ColorMode,
   CompactPoint,
   MapLayerId,
+  MapViewMode,
   ResortCluster,
+  SkiRunSegment,
   SkiTrackDataset,
   UnitSystem
 } from '../types/gpx';
 import {
+  escapeHtml,
   formatAltitude,
   formatDistance,
   formatSpeed,
-  getPointColor,
-  SESSION_PALETTE
+  getPointColor
 } from '../utils/resorts';
+import { MapOverlayControls } from './MapOverlayControls';
 
 interface MapCanvasProps {
   clusters: ResortCluster[];
   visibleTracks: SkiTrackDataset[];
   selectedResort: ResortCluster | null;
   selectedTrack: SkiTrackDataset | null;
+  selectedRun: SkiRunSegment | null;
   onSelectResort: (resortId: string | null) => void;
   onSelectTrack: (trackId: string | null) => void;
+  mapViewMode: MapViewMode;
+  onChangeMapViewMode: (mode: MapViewMode) => void;
   colorMode: ColorMode;
   onChangeColorMode: (mode: ColorMode) => void;
   mapLayer: MapLayerId;
@@ -33,6 +39,7 @@ interface MapCanvasProps {
   onToggleChairlifts: () => void;
   hoveredPoint: CompactPoint | null;
   units: UnitSystem;
+  isLoadingGeometry: boolean;
 }
 
 export const MapCanvas: React.FC<MapCanvasProps> = ({
@@ -40,8 +47,11 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   visibleTracks,
   selectedResort,
   selectedTrack,
+  selectedRun,
   onSelectResort,
   onSelectTrack,
+  mapViewMode,
+  onChangeMapViewMode,
   colorMode,
   onChangeColorMode,
   mapLayer,
@@ -51,7 +61,8 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   hideChairlifts,
   onToggleChairlifts,
   hoveredPoint,
-  units
+  units,
+  isLoadingGeometry
 }) => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -63,6 +74,11 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   const canvasRendererRef = useRef<L.Canvas | null>(null);
 
   const [currentZoom, setCurrentZoom] = useState<number>(4);
+
+  const overviewSignature = useMemo(
+    () => clusters.map((c) => c.resortId).join(','),
+    [clusters]
+  );
 
   // Initialize Leaflet Map once
   useEffect(() => {
@@ -107,7 +123,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     baseGroup.clearLayers();
 
     if (mapLayer === 'satellite-hybrid') {
-      // High-res Esri World Imagery + Hybrid Reference Labels (matches Whistler & Park City reference images)
       L.tileLayer(
         'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
         {
@@ -124,7 +139,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         }
       ).addTo(baseGroup);
     } else if (mapLayer === 'topo-terrain') {
-      // OpenTopoMap with contour lines and ski lifts
       L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', {
         maxZoom: 17,
         attribution: 'Map data: &copy; OpenStreetMap contributors, SRTM | Map style: &copy; OpenTopoMap'
@@ -135,7 +149,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         attribution: '&copy; OpenStreetMap contributors &copy; CARTO'
       }).addTo(baseGroup);
     } else {
-      // Dark Alpine
       L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
         maxZoom: 19,
         attribution: '&copy; OpenStreetMap contributors &copy; CARTO'
@@ -162,50 +175,48 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     }
   }, [showPisteOverlay]);
 
-  // Fly to bounds when selectedTrack or selectedResort changes
+  // Fly to bounds when selectedRun, selectedTrack, selectedResort, or overview filters change
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
 
-    if (selectedTrack) {
+    if (selectedRun) {
+      const b = L.latLngBounds(selectedRun.bounds[0], selectedRun.bounds[1]);
+      map.flyToBounds(b, { padding: [70, 70], maxZoom: 16, duration: 0.75 });
+    } else if (selectedTrack) {
       const b = L.latLngBounds(selectedTrack.bounds[0], selectedTrack.bounds[1]);
-      map.flyToBounds(b, { padding: [55, 55], maxZoom: 15, duration: 0.9 });
+      map.flyToBounds(b, { padding: [55, 55], maxZoom: 15, duration: 0.85 });
     } else if (selectedResort) {
       const b = L.latLngBounds(selectedResort.bounds[0], selectedResort.bounds[1]);
-      map.flyToBounds(b, { padding: [55, 55], maxZoom: 14, duration: 0.9 });
+      map.flyToBounds(b, { padding: [55, 55], maxZoom: 14, duration: 0.85 });
     } else if (clusters.length > 0) {
       const allBounds = L.latLngBounds(clusters[0].bounds[0], clusters[0].bounds[1]);
       for (const c of clusters) {
         allBounds.extend(c.bounds[0]);
         allBounds.extend(c.bounds[1]);
       }
-      map.flyToBounds(allBounds, { padding: [60, 60], maxZoom: 12, duration: 0.9 });
+      map.flyToBounds(allBounds, { padding: [60, 60], maxZoom: 12, duration: 0.85 });
     }
-  }, [selectedResort?.resortId, selectedTrack?.id]);
+  }, [selectedResort?.resortId, selectedTrack?.id, selectedRun?.runNumber, overviewSignature]);
 
-  // Render Resort Pins & Detailed GPS Paths
+  // Render GPS track polylines (skips rebuilds on zoom ticks)
+  const shouldDrawTracks = Boolean(selectedTrack || selectedResort || currentZoom >= 10);
+
   useEffect(() => {
     const map = mapRef.current;
-    const pinsGroup = pinsLayerGroupRef.current;
     const tracksGroup = tracksLayerGroupRef.current;
     const canvasRenderer = canvasRendererRef.current;
-    if (!map || !pinsGroup || !tracksGroup || !canvasRenderer) return;
+    if (!map || !tracksGroup || !canvasRenderer) return;
 
-    pinsGroup.clearLayers();
     tracksGroup.clearLayers();
+    if (!shouldDrawTracks) return;
 
-    // Determine which tracks should have their detailed GPS paths drawn:
-    // - If a specific track is selected: draw that track in full detail (and optionally dim sibling tracks at that resort)
-    // - If a resort is selected: draw all tracks at that resort
-    // - If zoomed in (zoom >= 10) or fewer than 18 tracks filtered: draw all visibleTracks!
-    // - Even in continental overview, draw all tracks so zoomed-in areas immediately show tracks, plus resort pins on top!
     const tracksToDraw = selectedTrack
       ? [selectedTrack]
       : selectedResort
       ? selectedResort.tracks
       : visibleTracks;
 
-    // Compute elevation range for elevation color mode
     let globalMinEle = 99999;
     let globalMaxEle = 0;
     for (const t of tracksToDraw) {
@@ -214,12 +225,21 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     }
     if (globalMinEle > globalMaxEle) globalMinEle = 0;
 
-    // Draw GPS paths
+    const baseWeight = selectedTrack ? 3.5 : currentZoom >= 12 ? 2.8 : 2.2;
+
     tracksToDraw.forEach((trk, sessionIdx) => {
       const pts = trk.points;
-      if (pts.length < 2) return;
+      if (!pts || pts.length < 2) return;
 
-      // Group consecutive segments of the same color to minimize Leaflet polyline objects
+      const trackLayer = L.featureGroup();
+      const hasRunFocus = Boolean(selectedRun && selectedTrack?.id === trk.id);
+
+      const isIndexInRun = (idx: number) =>
+        hasRunFocus &&
+        selectedRun !== null &&
+        idx >= selectedRun.startIdx &&
+        idx <= selectedRun.endIdx;
+
       let segCoords: [number, number][] = [[pts[0][0], pts[0][1]]];
       let currentColor = getPointColor(
         colorMode,
@@ -231,45 +251,50 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         sessionIdx
       );
       let currentSegType = pts[0][4];
+      let currentInRun = isIndexInRun(0);
 
-      const flushSegment = (coords: [number, number][], color: string, segType: number) => {
+      const flushSegment = (
+        coords: [number, number][],
+        color: string,
+        segType: number,
+        inRun: boolean
+      ) => {
         if (coords.length < 2) return;
         if (hideChairlifts && segType === 2) return;
 
         const isLift = segType === 2 && colorMode === 'activity';
+        const opacity = hasRunFocus
+          ? inRun
+            ? 1.0
+            : 0.22
+          : isLift
+          ? 0.55
+          : 0.92;
+        const weight = hasRunFocus ? (inRun ? 4.5 : 2.0) : baseWeight;
+
         const line = L.polyline(coords, {
           renderer: canvasRenderer,
           color,
-          weight: selectedTrack ? 3.5 : currentZoom >= 12 ? 2.8 : 2.2,
-          opacity: isLift ? 0.55 : 0.92,
+          weight,
+          opacity,
           dashArray: isLift ? '5, 6' : undefined,
           smoothFactor: 1.0
         });
+        (line as L.Polyline & { _baseRole?: string })._baseRole = hasRunFocus
+          ? inRun
+            ? 'run-focus'
+            : 'dim'
+          : 'normal';
 
-        line.on('click', (e) => {
-          L.DomEvent.stopPropagation(e);
-          onSelectResort(trk.resortId);
-          onSelectTrack(trk.id);
-        });
-
-        line.bindTooltip(
-          `<div class="map-track-tooltip">
-            <strong>${trk.resortName}</strong> — ${trk.date}<br/>
-            <span>${trk.name}</span> • <b>${formatSpeed(trk.topSpeedKmh, units, 1)}</b> max • <b>${formatDistance(trk.totalDistanceKm, units, 1)}</b>
-          </div>`,
-          { sticky: true, direction: 'top', offset: [0, -8] }
-        );
-
-        line.addTo(tracksGroup);
+        line.addTo(trackLayer);
       };
 
       for (let i = 1; i < pts.length; i++) {
         const pt = pts[i];
         const prev = pts[i - 1];
-        // Avoid drawing straight lines across large time/distance gaps (e.g., paused session)
         const latDiff = Math.abs(pt[0] - prev[0]);
         const lonDiff = Math.abs(pt[1] - prev[1]);
-        const isGap = latDiff > 0.015 || lonDiff > 0.015;
+        const isGap = pt[4] === -1 || latDiff > 0.015 || lonDiff > 0.015;
 
         const nextColor = getPointColor(
           colorMode,
@@ -281,70 +306,134 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
           sessionIdx
         );
         const nextSegType = pt[4];
+        const nextInRun = isIndexInRun(i);
 
         if (isGap) {
-          flushSegment(segCoords, currentColor, currentSegType);
+          flushSegment(segCoords, currentColor, currentSegType, currentInRun);
           segCoords = [[pt[0], pt[1]]];
           currentColor = nextColor;
           currentSegType = nextSegType;
-        } else if (nextColor !== currentColor || (hideChairlifts && nextSegType !== currentSegType)) {
+          currentInRun = nextInRun;
+        } else if (
+          nextColor !== currentColor ||
+          nextInRun !== currentInRun ||
+          (hideChairlifts && nextSegType !== currentSegType)
+        ) {
           segCoords.push([pt[0], pt[1]]);
-          flushSegment(segCoords, currentColor, currentSegType);
+          flushSegment(segCoords, currentColor, currentSegType, currentInRun);
           segCoords = [[pt[0], pt[1]]];
           currentColor = nextColor;
           currentSegType = nextSegType;
+          currentInRun = nextInRun;
         } else {
           segCoords.push([pt[0], pt[1]]);
         }
       }
-      flushSegment(segCoords, currentColor, currentSegType);
-    });
+      flushSegment(segCoords, currentColor, currentSegType, currentInRun);
 
-    // If a track or single resort is focused, add a Top Speed Callout Badge Marker on the map!
-    if (selectedTrack || (selectedResort && currentZoom >= 12)) {
+      trackLayer.on('click', (e) => {
+        L.DomEvent.stopPropagation(e);
+        onSelectResort(trk.resortId);
+        onSelectTrack(trk.id);
+      });
+
+      trackLayer.bindTooltip(
+        `<div class="map-track-tooltip">
+          <strong>${escapeHtml(trk.resortName)}</strong> — ${escapeHtml(trk.date)}<br/>
+          <span>${escapeHtml(trk.name)}</span> • <b>${escapeHtml(formatSpeed(trk.topSpeedKmh, units, 1))}</b> max • <b>${escapeHtml(formatDistance(trk.totalDistanceKm, units, 1))}</b>
+        </div>`,
+        { sticky: true, direction: 'top', offset: [0, -8] }
+      );
+
+      trackLayer.addTo(tracksGroup);
+    });
+  }, [
+    shouldDrawTracks,
+    visibleTracks,
+    selectedResort,
+    selectedTrack,
+    selectedRun,
+    colorMode,
+    hideChairlifts,
+    units
+  ]);
+
+  // Adjust stroke weights cheaply on zoom without rebuilding polylines
+  useEffect(() => {
+    const tracksGroup = tracksLayerGroupRef.current;
+    if (!tracksGroup) return;
+    const baseWeight = selectedTrack ? 3.5 : currentZoom >= 12 ? 2.8 : 2.2;
+    tracksGroup.eachLayer((fg) => {
+      if (fg instanceof L.FeatureGroup) {
+        fg.eachLayer((layer) => {
+          if (layer instanceof L.Polyline) {
+            const role = (layer as L.Polyline & { _baseRole?: string })._baseRole;
+            if (role === 'normal') {
+              layer.setStyle({ weight: baseWeight });
+            }
+          }
+        });
+      }
+    });
+  }, [currentZoom, selectedTrack?.id]);
+
+  // Render Resort Location Pins & Top Speed Callout separately from polylines
+  useEffect(() => {
+    const map = mapRef.current;
+    const pinsGroup = pinsLayerGroupRef.current;
+    if (!map || !pinsGroup) return;
+
+    pinsGroup.clearLayers();
+
+    // Top Speed Callout Badge Marker (focused track, run, or zoomed-in resort)
+    if (selectedRun || selectedTrack || (selectedResort && currentZoom >= 12)) {
       const bestTrack = selectedTrack
         ? selectedTrack
-        : selectedResort!.tracks.reduce((best, t) => (t.topSpeedKmh > best.topSpeedKmh ? t : best), selectedResort!.tracks[0]);
+        : selectedResort!.tracks.reduce(
+            (best, t) => (t.topSpeedKmh > best.topSpeedKmh ? t : best),
+            selectedResort!.tracks[0]
+          );
 
-      if (bestTrack && bestTrack.topSpeedPoint && bestTrack.topSpeedPoint[0] !== 0) {
-        const [lat, lon, ele] = bestTrack.topSpeedPoint;
+      const speedPt = selectedRun ? selectedRun.topSpeedPoint : bestTrack?.topSpeedPoint;
+      const speedVal = selectedRun ? selectedRun.topSpeedKmh : bestTrack?.topSpeedKmh ?? 0;
+
+      if (bestTrack && speedPt && speedPt[0] !== 0) {
+        const [lat, lon, ele] = speedPt;
         const speedBadgeIcon = L.divIcon({
           className: 'custom-speed-pin-wrapper',
           html: `
             <div class="speed-callout-pin">
-              <div class="speed-callout-tag">⚡ MAX ${formatSpeed(bestTrack.topSpeedKmh, units, 1)}</div>
+              <div class="speed-callout-tag">⚡ ${selectedRun ? `RUN ${selectedRun.runNumber} ` : ''}MAX ${escapeHtml(formatSpeed(speedVal, units, 1))}</div>
               <div class="speed-callout-dot"></div>
             </div>
           `,
-          iconSize: [120, 36],
-          iconAnchor: [60, 32]
+          iconSize: [140, 36],
+          iconAnchor: [70, 32]
         });
 
         L.marker([lat, lon], { icon: speedBadgeIcon, zIndexOffset: 900 })
           .bindTooltip(
-            `<strong>Top Speed Point</strong><br/>Speed: ${formatSpeed(bestTrack.topSpeedKmh, units, 1)}<br/>Altitude: ${formatAltitude(ele, units)}<br/>Session: ${bestTrack.date}`,
+            `<strong>${selectedRun ? `Run ${selectedRun.runNumber} Top Speed` : 'Session Top Speed'}</strong><br/>Speed: ${escapeHtml(formatSpeed(speedVal, units, 1))}<br/>Altitude: ${escapeHtml(formatAltitude(ele, units))}<br/>Session: ${escapeHtml(bestTrack.date)}`,
             { direction: 'top', offset: [0, -28] }
           )
           .addTo(pinsGroup);
       }
     }
 
-    // Render Resort Location Pins
-    // Show resort pins when in overview mode or zoomed out, or subtly when zoomed in
+    // Resort Location Pins
     clusters.forEach((cluster) => {
       const isSelected = selectedResort?.resortId === cluster.resortId;
-      // When zoomed deeply into a resort (>= 13), hide the giant resort pin so it doesn't cover the ski trails
       if (isSelected && currentZoom >= 13) return;
 
       const pinHtml = `
         <div class="resort-map-pin ${isSelected ? 'active' : ''}">
           <div class="pin-badge-days">${cluster.totalDays}d</div>
           <div class="pin-body">
-            <div class="pin-title">${cluster.resortName}</div>
+            <div class="pin-title">${escapeHtml(cluster.resortName)}</div>
             <div class="pin-metrics">
-              <span>${formatSpeed(cluster.topSpeedKmh, units, 0)}</span>
+              <span>${escapeHtml(formatSpeed(cluster.topSpeedKmh, units, 0))}</span>
               <span>•</span>
-              <span>${formatDistance(cluster.totalDistanceKm, units, 0)}</span>
+              <span>${escapeHtml(formatDistance(cluster.totalDistanceKm, units, 0))}</span>
             </div>
           </div>
           <div class="pin-arrow"></div>
@@ -370,12 +459,12 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
 
       marker.bindTooltip(
         `<div class="resort-pin-tooltip">
-          <div class="rpt-head"><strong>${cluster.resortName}</strong> (${cluster.resortState})</div>
-          <div class="rpt-row"><span>Ski Days:</span> <b>${cluster.totalDays} sessions</b></div>
-          <div class="rpt-row"><span>Total Distance:</span> <b>${formatDistance(cluster.totalDistanceKm, units, 1)}</b></div>
-          <div class="rpt-row"><span>Top Speed:</span> <b>${formatSpeed(cluster.topSpeedKmh, units, 1)}</b></div>
-          <div class="rpt-row"><span>Peak Altitude:</span> <b>${formatAltitude(cluster.maxAltitudeM, units)}</b></div>
-          <div class="rpt-row"><span>Total Vertical:</span> <b>${formatAltitude(cluster.totalVerticalDropM, units)}</b></div>
+          <div class="rpt-head"><strong>${escapeHtml(cluster.resortName)}</strong> ${cluster.resortState ? `(${escapeHtml(cluster.resortState)})` : ''}</div>
+          <div class="rpt-row"><span>Ski Days:</span> <b>${cluster.totalDays} days (${cluster.totalSessions} sessions)</b></div>
+          <div class="rpt-row"><span>Total Distance:</span> <b>${escapeHtml(formatDistance(cluster.totalDistanceKm, units, 1))}</b></div>
+          <div class="rpt-row"><span>Top Speed:</span> <b>${escapeHtml(formatSpeed(cluster.topSpeedKmh, units, 1))}</b></div>
+          <div class="rpt-row"><span>Peak Altitude:</span> <b>${escapeHtml(formatAltitude(cluster.maxAltitudeM, units))}</b></div>
+          <div class="rpt-row"><span>Total Vertical:</span> <b>${escapeHtml(formatAltitude(cluster.totalVerticalDropM, units))}</b></div>
           <div class="rpt-cta">Click pin to zoom into GPS tracks →</div>
         </div>`,
         { direction: 'top', offset: [0, -46] }
@@ -383,18 +472,9 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
 
       marker.addTo(pinsGroup);
     });
-  }, [
-    clusters,
-    visibleTracks,
-    selectedResort,
-    selectedTrack,
-    colorMode,
-    hideChairlifts,
-    currentZoom,
-    units
-  ]);
+  }, [clusters, selectedResort, selectedTrack, selectedRun, currentZoom, units]);
 
-  // Synchronized Hover Marker from Elevation/Speed Chart
+  // Synchronized Hover / Playback Marker
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -416,7 +496,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
 
       marker
         .bindTooltip(
-          `<strong>${formatSpeed(speed, units, 1)}</strong> • ${formatAltitude(ele, units)}<br/><span>${
+          `<strong>${escapeHtml(formatSpeed(speed, units, 1))}</strong> • ${escapeHtml(formatAltitude(ele, units))}<br/><span>${
             segType === 2 ? 'Chairlift / Ascent' : 'Downhill Run'
           }</span>`,
           { permanent: true, direction: 'top', offset: [0, -10], className: 'ChartHoverTooltip' }
@@ -430,146 +510,20 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   return (
     <div className="map-stage">
       <div ref={mapContainerRef} className="leaflet-map-container" />
-
-      {/* Floating Map Controls Overlay (Top Left & Top Right of Map) */}
-      <div className="map-overlay-top-left">
-        <div className="map-control-pill">
-          <span className="control-label">PATH COLOR:</span>
-          <button
-            className={`pill-btn ${colorMode === 'speed-whistler' ? 'active' : ''}`}
-            onClick={() => onChangeColorMode('speed-whistler')}
-            title="Cool Blue → Cyan → Green → Yellow → Red speed heatmap (Whistler 2024 style)"
-          >
-            Speed (Cool)
-          </button>
-          <button
-            className={`pill-btn ${colorMode === 'speed-parkcity' ? 'active' : ''}`}
-            onClick={() => onChangeColorMode('speed-parkcity')}
-            title="Warm Purple → Red → Orange → Yellow → Green speed heatmap (Park City 2022 style)"
-          >
-            Speed (Warm)
-          </button>
-          <button
-            className={`pill-btn ${colorMode === 'elevation' ? 'active' : ''}`}
-            onClick={() => onChangeColorMode('elevation')}
-            title="Color GPS paths by mountain elevation from base to summit"
-          >
-            Altitude
-          </button>
-          <button
-            className={`pill-btn ${colorMode === 'activity' ? 'active' : ''}`}
-            onClick={() => onChangeColorMode('activity')}
-            title="Highlight downhill ski runs vs dashed chairlift rides"
-          >
-            Runs vs Lifts
-          </button>
-          <button
-            className={`pill-btn ${colorMode === 'session' ? 'active' : ''}`}
-            onClick={() => onChangeColorMode('session')}
-            title="Assign a distinct color to each ski day/session"
-          >
-            By Day
-          </button>
-        </div>
-
-        <button
-          className={`map-toggle-chip ${!hideChairlifts ? 'active' : ''}`}
-          onClick={onToggleChairlifts}
-          title="Toggle visibility of uphill chairlift segments"
-        >
-          {hideChairlifts ? 'Chairlifts: Hidden' : 'Chairlifts: Visible'}
-        </button>
-      </div>
-
-      <div className="map-overlay-top-right">
-        <div className="map-control-pill">
-          <span className="control-label">BASE MAP:</span>
-          <button
-            className={`pill-btn ${mapLayer === 'satellite-hybrid' ? 'active' : ''}`}
-            onClick={() => onChangeMapLayer('satellite-hybrid')}
-          >
-            Satellite + Labels
-          </button>
-          <button
-            className={`pill-btn ${mapLayer === 'topo-terrain' ? 'active' : ''}`}
-            onClick={() => onChangeMapLayer('topo-terrain')}
-          >
-            Topo Terrain
-          </button>
-          <button
-            className={`pill-btn ${mapLayer === 'light-piste' ? 'active' : ''}`}
-            onClick={() => onChangeMapLayer('light-piste')}
-          >
-            Clean Map
-          </button>
-          <button
-            className={`pill-btn ${mapLayer === 'dark-alpine' ? 'active' : ''}`}
-            onClick={() => onChangeMapLayer('dark-alpine')}
-          >
-            Dark Alpine
-          </button>
-        </div>
-
-        <button
-          className={`map-toggle-chip ${showPisteOverlay ? 'active-piste' : ''}`}
-          onClick={onTogglePisteOverlay}
-          title="Overlay OpenSnowMap official ski trail difficulties and chairlift lines"
-        >
-          🎿 Ski Trail Overlay: {showPisteOverlay ? 'ON' : 'OFF'}
-        </button>
-      </div>
-
-      {/* Floating Legend */}
-      <div className="map-legend-box">
-        {colorMode === 'speed-whistler' && (
-          <div className="legend-row">
-            <span className="legend-title">Speed ({units === 'imperial' ? 'mph' : 'km/h'}):</span>
-            <span className="legend-stop"><i style={{ background: '#1d4ed8' }} /> Slow</span>
-            <span className="legend-stop"><i style={{ background: '#06b6d4' }} /> {units === 'imperial' ? '15' : '25'}</span>
-            <span className="legend-stop"><i style={{ background: '#10b981' }} /> {units === 'imperial' ? '25' : '40'}</span>
-            <span className="legend-stop"><i style={{ background: '#eab308' }} /> {units === 'imperial' ? '38' : '60'}</span>
-            <span className="legend-stop"><i style={{ background: '#f97316' }} /> {units === 'imperial' ? '45' : '72'}</span>
-            <span className="legend-stop"><i style={{ background: '#ef4444' }} /> Max</span>
-          </div>
-        )}
-        {colorMode === 'speed-parkcity' && (
-          <div className="legend-row">
-            <span className="legend-title">Speed ({units === 'imperial' ? 'mph' : 'km/h'}):</span>
-            <span className="legend-stop"><i style={{ background: '#9333ea' }} /> Lift/Slow</span>
-            <span className="legend-stop"><i style={{ background: '#e11d48' }} /> {units === 'imperial' ? '12' : '20'}</span>
-            <span className="legend-stop"><i style={{ background: '#f97316' }} /> {units === 'imperial' ? '20' : '32'}</span>
-            <span className="legend-stop"><i style={{ background: '#facc15' }} /> {units === 'imperial' ? '28' : '45'}</span>
-            <span className="legend-stop"><i style={{ background: '#22c55e' }} /> {units === 'imperial' ? '38+' : '60+'}</span>
-          </div>
-        )}
-        {colorMode === 'elevation' && (
-          <div className="legend-row">
-            <span className="legend-title">Altitude:</span>
-            <span className="legend-stop"><i style={{ background: '#10b981' }} /> Base</span>
-            <span className="legend-stop"><i style={{ background: '#06b6d4' }} /> Lower</span>
-            <span className="legend-stop"><i style={{ background: '#3b82f6' }} /> Mid</span>
-            <span className="legend-stop"><i style={{ background: '#8b5cf6' }} /> Upper</span>
-            <span className="legend-stop"><i style={{ background: '#f43f5e' }} /> Summit</span>
-          </div>
-        )}
-        {colorMode === 'activity' && (
-          <div className="legend-row">
-            <span className="legend-title">Segment Type:</span>
-            <span className="legend-stop"><i style={{ background: '#38bdf8' }} /> Downhill Ski Run</span>
-            <span className="legend-stop"><i style={{ background: '#94a3b8' }} /> Chairlift / Gondola</span>
-          </div>
-        )}
-        {colorMode === 'session' && (
-          <div className="legend-row">
-            <span className="legend-title">Sessions:</span>
-            {SESSION_PALETTE.slice(0, 6).map((c, idx) => (
-              <span key={c} className="legend-stop">
-                <i style={{ background: c }} /> Day {idx + 1}
-              </span>
-            ))}
-          </div>
-        )}
-      </div>
+      <MapOverlayControls
+        mapViewMode={mapViewMode}
+        onChangeMapViewMode={onChangeMapViewMode}
+        colorMode={colorMode}
+        onChangeColorMode={onChangeColorMode}
+        mapLayer={mapLayer}
+        onChangeMapLayer={onChangeMapLayer}
+        showPisteOverlay={showPisteOverlay}
+        onTogglePisteOverlay={onTogglePisteOverlay}
+        hideChairlifts={hideChairlifts}
+        onToggleChairlifts={onToggleChairlifts}
+        units={units}
+        isLoadingGeometry={isLoadingGeometry}
+      />
     </div>
   );
 };
