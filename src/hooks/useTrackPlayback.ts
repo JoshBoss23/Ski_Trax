@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MapViewMode, SkiRunSegment, SkiTrackDataset } from '../types/gpx';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CompactPoint, MapViewMode, SkiRunSegment, SkiTrackDataset } from '../types/gpx';
 import {
   InterpolatedTrackFrame,
   PovCameraMode,
   findRunAtTime,
-  interpolateTrackAtTime
+  interpolateTrackAtTime,
+  smoothTrackPointsForPlayback
 } from '../utils/povReplay';
 
 export const OVERVIEW_PLAYBACK_SPEEDS = [1, 2, 5, 15] as const;
@@ -18,6 +19,9 @@ export interface TrackPlaybackController {
   playEndSec: number;
   cameraMode: PovCameraMode;
   isPovActive: boolean;
+  smoothedPoints: CompactPoint[];
+  liveTimeRef: React.MutableRefObject<number>;
+  liveSyncMsRef: React.MutableRefObject<number>;
   playbackFrame: InterpolatedTrackFrame | null;
   activeRunAtPlayback: SkiRunSegment | null;
   availableSpeeds: readonly number[];
@@ -60,6 +64,7 @@ export function useTrackPlayback({
   const pendingAutoPovRef = useRef<'pov' | 'chase' | null>(null);
 
   const points = activeTrack?.points || [];
+  const smoothedPoints = useMemo(() => smoothTrackPointsForPlayback(points, 3.0), [points]);
   const runs = activeTrack?.runs || [];
   const canPlay = points.length >= 2;
 
@@ -67,6 +72,9 @@ export function useTrackPlayback({
   const playEndSec = activeRun
     ? activeRun.endTimeOffsetSec
     : (points[points.length - 1]?.[5] ?? Math.max(1, activeTrack?.durationSec ?? 1));
+
+  const liveTimeRef = useRef<number>(playStartSec);
+  const liveSyncMsRef = useRef<number>(typeof performance !== 'undefined' ? performance.now() : 0);
 
   const is3DView = mapViewMode === '3d' || mapViewMode === 'alpine';
   const isPovActive = is3DView && cameraMode !== 'free';
@@ -78,12 +86,16 @@ export function useTrackPlayback({
     setHasStarted(false);
     setCameraModeState('free');
     setPlaybackTimeSec(playStartSec);
+    liveTimeRef.current = playStartSec;
+    liveSyncMsRef.current = performance.now();
     pendingAutoPovRef.current = null;
   }, [activeTrack?.id, useUnfiltered]);
 
   // Reset or auto-start POV when switching selected run
   useEffect(() => {
     setPlaybackTimeSec(playStartSec);
+    liveTimeRef.current = playStartSec;
+    liveSyncMsRef.current = performance.now();
     if (pendingAutoPovRef.current && points.length >= 2) {
       const mode = pendingAutoPovRef.current;
       pendingAutoPovRef.current = null;
@@ -128,9 +140,13 @@ export function useTrackPlayback({
       setPlaybackTimeSec((prev) => {
         const next = prev + dtSec * playbackRate * baseMultiplier;
         if (next >= playEndSec) {
+          liveTimeRef.current = playEndSec;
+          liveSyncMsRef.current = now;
           setIsPlaying(false);
           return playEndSec;
         }
+        liveTimeRef.current = next;
+        liveSyncMsRef.current = now;
         return next;
       });
 
@@ -147,11 +163,11 @@ export function useTrackPlayback({
   }, [isPlaying, playbackRate, isPovActive, playEndSec, points.length]);
 
   const playbackFrame = useMemo(() => {
-    if (points.length === 0) return null;
+    if (smoothedPoints.length === 0) return null;
     if (!isPlaying && !hasStarted && cameraMode === 'free') return null;
     const lookAheadM = cameraMode === 'pov' ? 85 : 75;
-    return interpolateTrackAtTime(points, playbackTimeSec, lookAheadM);
-  }, [points, playbackTimeSec, isPlaying, hasStarted, cameraMode]);
+    return interpolateTrackAtTime(smoothedPoints, playbackTimeSec, lookAheadM);
+  }, [smoothedPoints, playbackTimeSec, isPlaying, hasStarted, cameraMode]);
 
   const activeRunAtPlayback = useMemo(() => {
     if (!playbackFrame) return activeRun;
@@ -163,16 +179,24 @@ export function useTrackPlayback({
     setIsPlaying((prev) => {
       if (prev) return false;
       setHasStarted(true);
-      setPlaybackTimeSec((cur) => (cur >= playEndSec - 0.5 ? playStartSec : cur));
+      setPlaybackTimeSec((cur) => {
+        const next = cur >= playEndSec - 0.5 ? playStartSec : cur;
+        liveTimeRef.current = next;
+        liveSyncMsRef.current = performance.now();
+        return next;
+      });
       return true;
     });
   }, [canPlay, playStartSec, playEndSec]);
 
   const seekTo = useCallback(
     (timeSec: number) => {
+      const clamped = Math.max(playStartSec, Math.min(playEndSec, timeSec));
       setIsPlaying(false);
       setHasStarted(true);
-      setPlaybackTimeSec(Math.max(playStartSec, Math.min(playEndSec, timeSec)));
+      liveTimeRef.current = clamped;
+      liveSyncMsRef.current = performance.now();
+      setPlaybackTimeSec(clamped);
     },
     [playStartSec, playEndSec]
   );
@@ -208,9 +232,12 @@ export function useTrackPlayback({
         POV_PLAYBACK_SPEEDS.includes(prev as 0.5 | 1 | 2 | 4 | 8) ? prev : 2
       );
       setHasStarted(true);
-      setPlaybackTimeSec((cur) =>
-        cur < playStartSec || cur >= playEndSec - 0.5 ? playStartSec : cur
-      );
+      setPlaybackTimeSec((cur) => {
+        const next = cur < playStartSec || cur >= playEndSec - 0.5 ? playStartSec : cur;
+        liveTimeRef.current = next;
+        liveSyncMsRef.current = performance.now();
+        return next;
+      });
       setIsPlaying(true);
     },
     [canPlay, mapViewMode, onChangeMapViewMode, playStartSec, playEndSec]
@@ -246,6 +273,9 @@ export function useTrackPlayback({
     playEndSec,
     cameraMode,
     isPovActive,
+    smoothedPoints,
+    liveTimeRef,
+    liveSyncMsRef,
     playbackFrame,
     activeRunAtPlayback,
     availableSpeeds,

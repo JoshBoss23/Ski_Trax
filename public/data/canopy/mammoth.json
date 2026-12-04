@@ -1,0 +1,28 @@
+{
+  "resortId": "mammoth",
+  "source": "Meta/WRI Global Canopy Height Map (1m CHM)",
+  "quadkeys": [
+    "023010330"
+  ],
+  "width": 2048,
+  "height": 2048,
+  "mercatorBounds": {
+    "minX": -13255121.559162239,
+    "maxX": -13243367.802878786,
+    "minY": 4520580.118906876,
+    "maxY": 4532504.32661438
+  },
+  "geoBounds": {
+    "minLat": 37.58226025149267,
+    "maxLat": 37.66709974850733,
+    "minLon": -119.07278289457619,
+    "maxLon": -118.9671971054238
+  },
+  "heightScale": 0.25,
+  "stats": {
+    "treedFraction": 0.3575,
+    "meanCanopyHeightM": 8.4,
+    "maxCanopyHeightM": 57,
+    "detectedCrownPeaks": 349634
+  }
+}

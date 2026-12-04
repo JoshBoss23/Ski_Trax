@@ -1,0 +1,29 @@
+{
+  "resortId": "whistler",
+  "source": "Meta/WRI Global Canopy Height Map (1m CHM)",
+  "quadkeys": [
+    "021212202",
+    "021212203"
+  ],
+  "width": 2048,
+  "height": 2048,
+  "mercatorBounds": {
+    "minX": -13701437.988695007,
+    "maxX": -13670312.703602562,
+    "minY": 6447346.220507604,
+    "maxY": 6475951.510388631
+  },
+  "geoBounds": {
+    "minLat": 50.00618025149267,
+    "maxLat": 50.17104974850733,
+    "minLon": -123.0821115966056,
+    "maxLon": -122.8025084033944
+  },
+  "heightScale": 0.25,
+  "stats": {
+    "treedFraction": 0.5463,
+    "meanCanopyHeightM": 12.81,
+    "maxCanopyHeightM": 51,
+    "detectedCrownPeaks": 2276579
+  }
+}

@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
   ColorMode,
   CompactPoint,
+  FogLevel,
   MapLayerId,
   MapViewMode,
   ResortCluster,
@@ -18,15 +19,23 @@ import {
   formatSpeed,
   getWhistlerSpeedColor
 } from '../utils/resorts';
-import { bearingToCompass } from '../utils/povReplay';
+import {
+  PovCameraMode,
+  bearingToCompass,
+  interpolateTrackAtTime
+} from '../utils/povReplay';
 import { TrackPlaybackController } from '../hooks/useTrackPlayback';
 import { MapOverlayControls } from './MapOverlayControls';
 import {
+  ALPINE_FOREST_DENSITY_PRESETS,
+  AlpineForestDensity,
+  CanopyHeightMap,
   ChunkedForestResult,
   DemGrid,
   buildResortMasks,
   createGeoOrigin,
   generateChunkedTreePlacements,
+  getResortDeciduousMix,
   latLonToLocalXZ,
   loadResortCanopyMap,
   loadResortDemGrid,
@@ -34,11 +43,17 @@ import {
 } from '../utils/alpineTerrain';
 import {
   ALPINE_LIGHTING_PRESETS,
+  AlpineCallout,
   AlpineLightingPresetId,
+  AlpineRibbonMode,
   AlpineRiderType,
   AlpineShadowSystem,
   AnimatedSnowboarder,
   ChunkedConiferForest,
+  LiftCableSample,
+  RiderLiftSync,
+  buildAlpineCallouts,
+  computeAlpineFogDensity,
   createAlpineShadowSystem,
   createBuildingsMesh,
   createCarvedTrailSystem,
@@ -46,6 +61,7 @@ import {
   createChaseSkierMesh,
   createChaseSnowboarderMesh,
   createChunkedConiferForest,
+  createRiderChairMesh,
   createSkyDome,
   createSnowFlurriesSystem,
   createSprayParticlesSystem,
@@ -75,6 +91,8 @@ interface Alpine3DCanvasProps {
   onToggleChairlifts: () => void;
   hoveredPoint: CompactPoint | null;
   playback: TrackPlaybackController;
+  fogLevel: FogLevel;
+  onChangeFogLevel: (level: FogLevel) => void;
   units: UnitSystem;
   isLoadingGeometry: boolean;
 }
@@ -84,9 +102,12 @@ interface LoadedAlpineWorld {
   grid: DemGrid;
   pistes: ResortPisteWay[];
   infra: ResortInfraData | null;
+  canopyMap: CanopyHeightMap | null;
   splatData: Uint8Array;
   splatSize: number;
   forestData: ChunkedForestResult;
+  forestDensity: AlpineForestDensity;
+  forestBuildMs: number;
   hasRealChm: boolean;
 }
 
@@ -107,6 +128,8 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
   onToggleChairlifts,
   hoveredPoint,
   playback,
+  fogLevel,
+  onChangeFogLevel,
   units,
   isLoadingGeometry
 }) => {
@@ -116,8 +139,23 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
   const [terrainExaggeration, setTerrainExaggeration] = useState<number>(1.35);
   const [lightingPreset, setLightingPreset] = useState<AlpineLightingPresetId>('tactical');
   const [riderType, setRiderType] = useState<AlpineRiderType>('snowboarder');
+  const [povRibbonMode, setPovRibbonMode] = useState<AlpineRibbonMode>('fade');
   const [showFlurries, setShowFlurries] = useState<boolean>(true);
+  const [showLabels, setShowLabels] = useState<boolean>(true);
+  const [forestDensity, setForestDensity] = useState<AlpineForestDensity>('dense');
   const [loadedWorld, setLoadedWorld] = useState<LoadedAlpineWorld | null>(null);
+
+  const cycleForestDensity = () => {
+    setForestDensity((prev) =>
+      prev === 'standard'
+        ? 'dense'
+        : prev === 'dense'
+        ? 'ultra'
+        : prev === 'ultra'
+        ? 'extreme'
+        : 'standard'
+    );
+  };
 
   const activeResort = useMemo(
     () => selectedResort || clusters.find((c) => c.resortId === 'hunter') || clusters[0] || null,
@@ -132,6 +170,24 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
     return activeResort.tracks;
   }, [activeResort, selectedTrack]);
 
+  const callouts = useMemo<AlpineCallout[]>(() => {
+    if (!loadedWorld || !activeResort) return [];
+    return buildAlpineCallouts({
+      resortName: activeResort.resortName,
+      grid: loadedWorld.grid,
+      pistes: loadedWorld.pistes,
+      infra: loadedWorld.infra,
+      tracks: activeResort.tracks,
+      units
+    });
+  }, [loadedWorld, activeResort?.resortName, activeResort?.tracks, units]);
+
+  const calloutElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const calloutsRef = useRef<AlpineCallout[]>(callouts);
+  calloutsRef.current = callouts;
+  const perfPillRef = useRef<HTMLDivElement | null>(null);
+  const perfStatsSpanRef = useRef<HTMLSpanElement | null>(null);
+
   // Refs synced for the 60 FPS WebGL animation loop
   const playbackRef = useRef(playback);
   playbackRef.current = playback;
@@ -141,10 +197,18 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
   exagRef.current = terrainExaggeration;
   const flurriesFlagRef = useRef(showFlurries);
   flurriesFlagRef.current = showFlurries;
+  const showLabelsRef = useRef(showLabels);
+  showLabelsRef.current = showLabels;
+  const forestDensityRef = useRef<AlpineForestDensity>(forestDensity);
+  forestDensityRef.current = forestDensity;
   const riderTypeRef = useRef<AlpineRiderType>(riderType);
   riderTypeRef.current = riderType;
+  const povRibbonModeRef = useRef<AlpineRibbonMode>(povRibbonMode);
+  povRibbonModeRef.current = povRibbonMode;
   const lightingRef = useRef<AlpineLightingPresetId>(lightingPreset);
   lightingRef.current = lightingPreset;
+  const fogLevelRef = useRef<FogLevel>(fogLevel);
+  fogLevelRef.current = fogLevel;
   const worldRef = useRef<LoadedAlpineWorld | null>(null);
   worldRef.current = loadedWorld;
 
@@ -163,11 +227,20 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
     infraGroup: THREE.Group;
     tracksGroup: THREE.Group;
     riderGroup: THREE.Group;
+    riderChairMesh: THREE.Group;
     snowboarder: AnimatedSnowboarder;
     skierMesh: THREE.Group;
     carvedTrail: ReturnType<typeof createCarvedTrailSystem>;
     beaconMesh: THREE.Mesh;
-    updateChairlifts: (elapsedSec: number) => void;
+    updateChairlifts: (simTimeSec: number, riderSync?: RiderLiftSync) => void;
+    sampleLiftCable: (
+      x: number,
+      z: number,
+      dirX: number,
+      dirZ: number,
+      maxDistM?: number
+    ) => LiftCableSample | null;
+    setRibbonOpacity: (scale: number) => void;
     flurries: ReturnType<typeof createSnowFlurriesSystem>;
     spray: ReturnType<typeof createSprayParticlesSystem>;
     camTween: {
@@ -232,9 +305,13 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
     scene.add(tracksGroup);
 
     const riderGroup = new THREE.Group();
+    riderGroup.rotation.order = 'YXZ';
+    const riderChairMesh = createRiderChairMesh();
+    riderChairMesh.visible = false;
     const snowboarder = createChaseSnowboarderMesh();
     const skierMesh = createChaseSkierMesh();
     skierMesh.visible = false;
+    riderGroup.add(riderChairMesh);
     riderGroup.add(snowboarder.group);
     riderGroup.add(skierMesh);
     riderGroup.visible = false;
@@ -253,7 +330,7 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
     const flurries = createSnowFlurriesSystem(420);
     scene.add(flurries.points);
 
-    const spray = createSprayParticlesSystem(80);
+    const spray = createSprayParticlesSystem(150);
     scene.add(spray.points);
 
     const camTween = {
@@ -295,36 +372,61 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
       infraGroup,
       tracksGroup,
       riderGroup,
+      riderChairMesh,
       snowboarder,
       skierMesh,
       carvedTrail,
       beaconMesh,
       updateChairlifts: () => {},
+      sampleLiftCable: () => null,
+      setRibbonOpacity: () => {},
       flurries,
       spray,
       camTween
     };
 
-    // Smooth camera state for POV / Chase & pre-allocated frustum helpers
+    // Smooth camera & rider state for POV / Chase & pre-allocated frustum helpers
     const smoothPos = new THREE.Vector3();
     const smoothTarget = new THREE.Vector3();
+    const smoothRiderPos = new THREE.Vector3();
     const camFrustum = new THREE.Frustum();
     const shadowFrustum = new THREE.Frustum();
     const projScreenMat = new THREE.Matrix4();
+    const projVec = new THREE.Vector3();
+    const placedCalloutBoxes: Array<[number, number, number, number]> = [];
     let smoothInit = false;
+    let prevCamMode: PovCameraMode = 'free';
+    let smoothRiderYaw = 0;
+    let smoothCamYaw = 0;
+    let smoothSlopeRad = 0;
     let smoothBank = 0;
-    let prevLookDirX = 0;
-    let prevLookDirZ = -1;
+    let smoothLiftFactor = 0;
+    let smoothLiftHeightAboveGround = 0;
+    let smoothRibbonOpacity = 1.0;
+    let liftSimTimeSec = 0;
+
+    const lerpAngleRad = (cur: number, target: number, alpha: number): number => {
+      let diff = target - cur;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      return cur + diff * Math.max(0, Math.min(1, alpha));
+    };
 
     let rafId = 0;
     let lastMs = performance.now();
     let elapsedSec = 0;
+    let fpsEma = 60;
+    let lastPerfDomMs = 0;
 
     const animate = (nowMs: number) => {
       rafId = requestAnimationFrame(animate);
-      const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastMs) / 1000));
+      const rawDtMs = Math.max(1, nowMs - lastMs);
+      const dt = Math.min(0.05, Math.max(0.001, rawDtMs / 1000));
       lastMs = nowMs;
       elapsedSec += dt;
+
+      const instFps = Math.min(240, 1000 / rawDtMs);
+      fpsEma = fpsEma + (instFps - fpsEma) * 0.08;
 
       const ctx = threeRef.current;
       if (!ctx) return;
@@ -332,7 +434,6 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
       if (ctx.forest) {
         ctx.forest.material.uniforms.uTime.value = elapsedSec;
       }
-      ctx.updateChairlifts(elapsedSec);
       if (ctx.sky) {
         ctx.sky.mesh.position.copy(ctx.camera.position);
       }
@@ -345,39 +446,148 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
 
       const shadowFocus = new THREE.Vector3();
       let hasRiderFocus = false;
+      let riderLiftSync: RiderLiftSync | undefined;
 
       if (world && frame && (camMode === 'pov' || camMode === 'chase')) {
         ctx.controls.enabled = false;
         ctx.camTween.active = false;
 
-        const [sx, sz] = latLonToLocalXZ(world.grid.origin, frame.lat, frame.lon);
-        const groundY = (sampleElevation(world.grid, sx, sz) - world.grid.minEleM) * exag;
+        // Sub-frame 60 FPS Centripetal Catmull-Rom evaluation between React ticks
+        const sinceSyncSec = pb.isPlaying
+          ? Math.min(0.05, Math.max(0, (nowMs - pb.liveSyncMsRef.current) / 1000))
+          : 0;
+        const liveTimeSec = pb.isPlaying
+          ? Math.max(
+              pb.playStartSec,
+              Math.min(pb.playEndSec, pb.liveTimeRef.current + sinceSyncSec * pb.playbackRate)
+            )
+          : pb.playbackTimeSec;
+        liftSimTimeSec = liveTimeSec;
+        const liveFrame =
+          pb.smoothedPoints.length >= 2
+            ? interpolateTrackAtTime(
+                pb.smoothedPoints,
+                liveTimeSec,
+                camMode === 'pov' ? 45 : 55
+              ) ?? frame
+            : frame;
 
-        const [lax, laz] = latLonToLocalXZ(
-          world.grid.origin,
-          frame.lookAheadLat,
-          frame.lookAheadLon
-        );
-        const laGroundY = (sampleElevation(world.grid, lax, laz) - world.grid.minEleM) * exag;
+        const [sx, sz] = latLonToLocalXZ(world.grid.origin, liveFrame.lat, liveFrame.lon);
+        const rawGroundY = (sampleElevation(world.grid, sx, sz) - world.grid.minEleM) * exag;
 
-        let dirX = lax - sx;
-        let dirZ = laz - sz;
-        const dirLen = Math.hypot(dirX, dirZ);
-        if (dirLen > 0.5) {
-          dirX /= dirLen;
-          dirZ /= dirLen;
-        } else {
-          const rad = (frame.bearingDeg * Math.PI) / 180;
-          dirX = Math.sin(rad);
-          dirZ = -Math.cos(rad);
+        const tanRad = (liveFrame.tangentBearingDeg * Math.PI) / 180;
+        const tanX = Math.sin(tanRad);
+        const tanZ = -Math.cos(tanRad);
+
+        const cableSample = liveFrame.isAerialLiftRide
+          ? ctx.sampleLiftCable(sx, sz, tanX, tanZ, 44)
+          : null;
+
+        let effectiveLiftFactor = 0;
+        let targetX = sx;
+        let targetZ = sz;
+        let snappedGroundY = rawGroundY;
+        let targetLiftHeightAboveGround = 0;
+
+        if (liveFrame.isAerialLiftRide && !cableSample?.isSurface) {
+          if (cableSample) {
+            const endDist = Math.min(cableSample.distFromStartM, cableSample.distFromEndM);
+            const termU = Math.max(0, Math.min(1, endDist / 26));
+            const termRamp = termU * termU * (3 - 2 * termU);
+            effectiveLiftFactor = Math.min(liveFrame.liftClearanceFactor, termRamp);
+            targetX = sx + (cableSample.cablePos.x - sx) * effectiveLiftFactor;
+            targetZ = sz + (cableSample.cablePos.z - sz) * effectiveLiftFactor;
+            snappedGroundY =
+              (sampleElevation(world.grid, targetX, targetZ) - world.grid.minEleM) * exag;
+            const hangerDrop = cableSample.isGondola ? 2.45 : 2.18;
+            const aerialHeight = Math.max(0, cableSample.cablePos.y - hangerDrop - snappedGroundY);
+            targetLiftHeightAboveGround = aerialHeight * effectiveLiftFactor;
+            if (effectiveLiftFactor > 0.12) {
+              riderLiftSync = {
+                loopId: cableSample.loopId,
+                distFromStartM: cableSample.distFromStartM,
+                active: true
+              };
+            }
+          } else {
+            effectiveLiftFactor = liveFrame.liftClearanceFactor;
+            targetLiftHeightAboveGround = 8.5 * effectiveLiftFactor;
+          }
         }
 
-        // Compute subtle turn curvature for banking
-        const crossTurn = prevLookDirX * dirZ - prevLookDirZ * dirX;
-        prevLookDirX = dirX;
-        prevLookDirZ = dirZ;
-        const targetBank = Math.max(-0.28, Math.min(0.28, crossTurn * 6.5));
-        smoothBank += (targetBank - smoothBank) * Math.min(1, dt * 5);
+        const jumpReset =
+          !smoothInit ||
+          prevCamMode !== camMode ||
+          liveFrame.isGap ||
+          Math.hypot(targetX - smoothRiderPos.x, targetZ - smoothRiderPos.z) > 28;
+
+        if (jumpReset) {
+          smoothRiderPos.set(targetX, snappedGroundY + targetLiftHeightAboveGround, targetZ);
+          smoothLiftFactor = effectiveLiftFactor;
+          smoothLiftHeightAboveGround = targetLiftHeightAboveGround;
+        } else {
+          const xzAlpha = 1 - Math.exp(-dt * 15);
+          smoothRiderPos.x += (targetX - smoothRiderPos.x) * xzAlpha;
+          smoothRiderPos.z += (targetZ - smoothRiderPos.z) * xzAlpha;
+          smoothLiftFactor += (effectiveLiftFactor - smoothLiftFactor) * (1 - Math.exp(-dt * 5.0));
+          smoothLiftHeightAboveGround +=
+            (targetLiftHeightAboveGround - smoothLiftHeightAboveGround) *
+            (1 - Math.exp(-dt * 6.0));
+          const curGroundY =
+            (sampleElevation(world.grid, smoothRiderPos.x, smoothRiderPos.z) - world.grid.minEleM) *
+            exag;
+          smoothRiderPos.y = curGroundY + smoothLiftHeightAboveGround;
+        }
+
+        const splineYaw = Math.atan2(-tanX, -tanZ);
+        const targetRiderYaw =
+          effectiveLiftFactor > 0.25 && cableSample
+            ? lerpAngleRad(splineYaw, cableSample.cableYaw, Math.min(1, effectiveLiftFactor))
+            : splineYaw;
+
+        smoothRiderYaw = jumpReset
+          ? targetRiderYaw
+          : lerpAngleRad(smoothRiderYaw, targetRiderYaw, 1 - Math.exp(-dt * 10));
+
+        const rDirX = -Math.sin(smoothRiderYaw);
+        const rDirZ = -Math.cos(smoothRiderYaw);
+
+        // Sample terrain slope across an 8 m ski base along travel direction
+        const eleAhead = sampleElevation(
+          world.grid,
+          smoothRiderPos.x + rDirX * 4,
+          smoothRiderPos.z + rDirZ * 4
+        );
+        const eleBehind = sampleElevation(
+          world.grid,
+          smoothRiderPos.x - rDirX * 4,
+          smoothRiderPos.z - rDirZ * 4
+        );
+        const rawSlopeRad = Math.max(
+          -0.46,
+          Math.min(0.46, Math.atan2((eleAhead - eleBehind) * exag, 8))
+        );
+        smoothSlopeRad = jumpReset
+          ? rawSlopeRad
+          : smoothSlopeRad + (rawSlopeRad - smoothSlopeRad) * (1 - Math.exp(-dt * 7));
+
+        // Frame-rate-independent carving lean driven by spline turn rate + speed
+        const speedMps = liveFrame.speedKmh / 3.6;
+        const speedScale = Math.min(1, speedMps / 10);
+        const targetBank =
+          liveFrame.segType === 2
+            ? 0
+            : Math.max(-0.34, Math.min(0.34, liveFrame.turnRateRadPerSec * 0.42 * speedScale));
+        smoothBank = jumpReset
+          ? targetBank
+          : smoothBank + (targetBank - smoothBank) * (1 - Math.exp(-dt * 5.5));
+
+        const camYawRate = camMode === 'chase' ? 3.8 : 5.2;
+        smoothCamYaw = jumpReset
+          ? smoothRiderYaw
+          : lerpAngleRad(smoothCamYaw, smoothRiderYaw, 1 - Math.exp(-dt * camYawRate));
+        const camDirX = -Math.sin(smoothCamYaw);
+        const camDirZ = -Math.cos(smoothCamYaw);
 
         const desiredPos = new THREE.Vector3();
         const desiredTarget = new THREE.Vector3();
@@ -388,83 +598,122 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
             ctx.camera.updateProjectionMatrix();
           }
           ctx.riderGroup.visible = false;
-          ctx.carvedTrail.update(null, false, false);
-          desiredPos.set(sx, groundY + 1.95, sz);
-          desiredTarget.set(
-            sx + dirX * 42,
-            Math.max(laGroundY + 1.1, groundY - 6.0),
-            sz + dirZ * 42
+          ctx.riderChairMesh.visible = false;
+          ctx.carvedTrail.update(null, false, jumpReset);
+
+          const eyeOffset = 1.95 - 0.53 * smoothLiftFactor;
+          desiredPos.set(smoothRiderPos.x, smoothRiderPos.y + eyeOffset, smoothRiderPos.z);
+          const lookDist = 42;
+          const eleAhead42 =
+            (sampleElevation(
+              world.grid,
+              smoothRiderPos.x + camDirX * lookDist,
+              smoothRiderPos.z + camDirZ * lookDist
+            ) -
+              world.grid.minEleM) *
+            exag;
+          const slopeDrop = Math.tan(smoothSlopeRad) * lookDist;
+          const lookY = Math.max(
+            eleAhead42 + 1.1 + 1.2 * smoothLiftFactor,
+            smoothRiderPos.y +
+              eyeOffset +
+              slopeDrop -
+              (smoothLiftFactor > 0.2 ? 0.8 : 2.55)
           );
-          if (dirLen > 1) {
-            desiredTarget.set(lax, laGroundY + 1.0, laz);
-          }
-          ctx.camera.up.set(Math.sin(smoothBank * 0.45), Math.cos(smoothBank * 0.45), 0);
+          desiredTarget.set(
+            smoothRiderPos.x + camDirX * lookDist,
+            lookY,
+            smoothRiderPos.z + camDirZ * lookDist
+          );
+          ctx.camera.up.set(Math.sin(smoothBank * 0.3), Math.cos(smoothBank * 0.3), 0);
         } else {
           if (Math.abs(ctx.camera.fov - 52) > 0.2) {
             ctx.camera.fov = 52;
             ctx.camera.updateProjectionMatrix();
           }
           const isBoard = riderTypeRef.current === 'snowboarder';
+          const onChair = smoothLiftFactor > 0.15;
+          const isLiftNow = onChair || liveFrame.segType === 2;
           ctx.snowboarder.group.visible = isBoard;
           ctx.skierMesh.visible = !isBoard;
+          ctx.skierMesh.position.y = onChair ? 0.12 : 0;
+          ctx.riderChairMesh.visible = onChair;
           ctx.riderGroup.visible = true;
-          ctx.riderGroup.position.set(sx, groundY, sz);
+          ctx.riderGroup.position.copy(smoothRiderPos);
           ctx.riderGroup.rotation.set(
-            0,
-            Math.atan2(-dirX, -dirZ),
-            -smoothBank * (isBoard ? 1.35 : 1.1)
+            isLiftNow ? 0 : smoothSlopeRad,
+            smoothRiderYaw,
+            -smoothBank * (isBoard ? 1.45 : 1.15)
           );
           if (isBoard) {
             ctx.snowboarder.updatePose(
-              smoothBank * 1.35,
-              frame.speedKmh / 3.6,
+              smoothBank * 1.45,
+              speedMps,
               elapsedSec,
-              frame.segType === 2
+              isLiftNow,
+              smoothSlopeRad
             );
           }
           ctx.carvedTrail.update(
             ctx.riderGroup.position,
-            frame.segType !== 2,
-            false
+            !isLiftNow,
+            jumpReset
           );
 
-          const backDist = 11.5;
-          const camX = sx - dirX * backDist;
-          const camZ = sz - dirZ * backDist;
+          const backDist = 11.5 + 1.5 * smoothLiftFactor;
+          const camX = smoothRiderPos.x - camDirX * backDist;
+          const camZ = smoothRiderPos.z - camDirZ * backDist;
           const camGround =
             (sampleElevation(world.grid, camX, camZ) - world.grid.minEleM) * exag;
-          desiredPos.set(camX, Math.max(camGround + 2.0, groundY + 4.6), camZ);
-          desiredTarget.set(sx + dirX * 14, groundY + 1.3, sz + dirZ * 14);
+          const camHeightOffset = 4.4 - 1.1 * smoothLiftFactor;
+          desiredPos.set(camX, Math.max(camGround + 2.2, smoothRiderPos.y + camHeightOffset), camZ);
+          const liftLookUp = Math.max(0, Math.tan(smoothSlopeRad)) * 10 * smoothLiftFactor;
+          desiredTarget.set(
+            smoothRiderPos.x + camDirX * 14,
+            smoothRiderPos.y + 1.3 + liftLookUp,
+            smoothRiderPos.z + camDirZ * 14
+          );
           ctx.camera.up.set(0, 1, 0);
         }
 
-        shadowFocus.set(sx + dirX * 32, groundY, sz + dirZ * 32);
+        shadowFocus.set(
+          smoothRiderPos.x + camDirX * 32,
+          smoothRiderPos.y,
+          smoothRiderPos.z + camDirZ * 32
+        );
         hasRiderFocus = true;
 
-        if (!smoothInit) {
+        if (jumpReset) {
           smoothPos.copy(desiredPos);
           smoothTarget.copy(desiredTarget);
           smoothInit = true;
         } else {
-          const alpha = 1 - Math.exp(-dt * 8.5);
-          smoothPos.lerp(desiredPos, alpha);
-          smoothTarget.lerp(desiredTarget, alpha);
+          const posAlpha = 1 - Math.exp(-dt * (camMode === 'pov' ? 14 : 7.5));
+          const tgtAlpha = 1 - Math.exp(-dt * (camMode === 'pov' ? 6.5 : 7.0));
+          smoothPos.lerp(desiredPos, posAlpha);
+          smoothTarget.lerp(desiredTarget, tgtAlpha);
         }
 
         ctx.camera.position.copy(smoothPos);
         ctx.camera.lookAt(smoothTarget);
+        prevCamMode = camMode;
 
         ctx.spray.update(
           ctx.riderGroup.position,
-          new THREE.Vector2(dirX, dirZ),
+          new THREE.Vector2(rDirX, rDirZ),
           smoothBank,
           dt,
-          camMode === 'chase' && pb.isPlaying && frame.segType !== 2
+          camMode === 'chase' && pb.isPlaying && smoothLiftFactor <= 0.15 && liveFrame.segType !== 2,
+          speedMps
         );
       } else {
         smoothInit = false;
+        smoothLiftFactor = 0;
+        smoothLiftHeightAboveGround = 0;
+        prevCamMode = 'free';
         ctx.controls.enabled = true;
         ctx.riderGroup.visible = false;
+        ctx.riderChairMesh.visible = false;
         ctx.carvedTrail.update(null, false, true);
         ctx.spray.update(null, new THREE.Vector2(0, -1), 0, dt, false);
 
@@ -497,7 +746,22 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
             ctx.camera.position.y = groundUnderCam + 4;
           }
         }
+
+        if (pb.isPlaying) {
+          const sinceSyncSec = Math.min(
+            0.05,
+            Math.max(0, (nowMs - pb.liveSyncMsRef.current) / 1000)
+          );
+          liftSimTimeSec = Math.max(
+            pb.playStartSec,
+            Math.min(pb.playEndSec, pb.liveTimeRef.current + sinceSyncSec * pb.playbackRate * 8)
+          );
+        } else {
+          liftSimTimeSec += dt;
+        }
       }
+
+      ctx.updateChairlifts(liftSimTimeSec, riderLiftSync);
 
       if (!hasRiderFocus) {
         shadowFocus.copy(ctx.controls.target);
@@ -515,6 +779,26 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
       }
 
       ctx.flurries.update(ctx.camera.position, elapsedSec, flurriesFlagRef.current);
+
+      // Smoothly fade GPS ribbon opacity in POV / Chase modes (Full / Fade / Off)
+      const targetRibbonOpacity =
+        camMode === 'free'
+          ? 1.0
+          : povRibbonModeRef.current === 'full'
+          ? 1.0
+          : povRibbonModeRef.current === 'fade'
+          ? 0.22
+          : 0.0;
+      if (Math.abs(targetRibbonOpacity - smoothRibbonOpacity) < 0.003) {
+        smoothRibbonOpacity = targetRibbonOpacity;
+      } else {
+        smoothRibbonOpacity +=
+          (targetRibbonOpacity - smoothRibbonOpacity) * (1 - Math.exp(-dt * 9));
+      }
+      ctx.setRibbonOpacity(smoothRibbonOpacity);
+
+      let frameCalls = 0;
+      let frameTris = 0;
 
       // Hardware Shadow Map Pass (250 m bubble around rider or orbit target)
       if (ctx.terrain) {
@@ -546,6 +830,8 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
         ctx.renderer.setRenderTarget(ctx.shadowSystem.renderTarget);
         ctx.renderer.clearDepth();
         ctx.renderer.render(ctx.scene, ctx.shadowSystem.camera);
+        frameCalls += ctx.renderer.info.render.calls;
+        frameTris += ctx.renderer.info.render.triangles;
         ctx.renderer.setRenderTarget(null);
 
         ctx.forest?.restoreMainPass();
@@ -567,6 +853,94 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
       ctx.forest?.updateLOD(ctx.camera.position, camFrustum);
 
       ctx.renderer.render(ctx.scene, ctx.camera);
+      frameCalls += ctx.renderer.info.render.calls;
+      frameTris += ctx.renderer.info.render.triangles;
+
+      if (nowMs - lastPerfDomMs >= 350) {
+        lastPerfDomMs = nowMs;
+        const roundedFps = Math.round(fpsEma);
+        const triLabel =
+          frameTris >= 1_000_000
+            ? `${(frameTris / 1_000_000).toFixed(2)}M`
+            : `${Math.round(frameTris / 1000)}k`;
+        if (perfPillRef.current && world) {
+          perfPillRef.current.dataset.fps = String(roundedFps);
+          perfPillRef.current.dataset.tris = String(frameTris);
+          perfPillRef.current.dataset.calls = String(frameCalls);
+          perfPillRef.current.dataset.trees = String(world.forestData.totalTrees);
+          perfPillRef.current.dataset.buildMs = String(world.forestBuildMs);
+          perfPillRef.current.dataset.density = world.forestDensity;
+        }
+        if (perfStatsSpanRef.current) {
+          perfStatsSpanRef.current.textContent = `${roundedFps} FPS · ${triLabel} tris · ${frameCalls} calls`;
+        }
+      }
+
+      // Update projected screen-space Tactical 3D callout pins (zero React state churn)
+      const list = calloutsRef.current;
+      const els = calloutElsRef.current;
+      const viewW = ctx.renderer.domElement.clientWidth;
+      const viewH = ctx.renderer.domElement.clientHeight;
+      if (!world || !showLabelsRef.current || viewW < 20 || viewH < 20) {
+        for (let i = 0; i < list.length; i++) {
+          const el = els.get(list[i].id);
+          if (el) el.style.opacity = '0';
+        }
+      } else {
+        placedCalloutBoxes.length = 0;
+        const camPos = ctx.camera.position;
+        for (let i = 0; i < list.length; i++) {
+          const c = list[i];
+          const el = els.get(c.id);
+          if (!el) continue;
+
+          const yOffset = c.kind === 'peak' ? 28 : c.kind === 'lift' ? 16 : 8;
+          const wy = (c.eleM - world.grid.minEleM) * exag + yOffset;
+          const d = Math.hypot(c.x - camPos.x, wy - camPos.y, c.z - camPos.z);
+          const maxD = camMode === 'free' ? 4800 : c.kind === 'trail' ? 750 : 1200;
+
+          if (d < 12 || d > maxD) {
+            el.style.opacity = '0';
+            continue;
+          }
+
+          projVec.set(c.x, wy, c.z).project(ctx.camera);
+          if (projVec.z < -1 || projVec.z > 1) {
+            el.style.opacity = '0';
+            continue;
+          }
+
+          const sx = (projVec.x * 0.5 + 0.5) * viewW;
+          const sy = (-projVec.y * 0.5 + 0.5) * viewH;
+          if (sx < 58 || sx > viewW - 58 || sy < 56 || sy > viewH - 44) {
+            el.style.opacity = '0';
+            continue;
+          }
+
+          const x0 = sx - 58;
+          const y0 = sy - 30;
+          const x1 = sx + 58;
+          const y1 = sy + 2;
+          let overlapped = false;
+          for (let j = 0; j < placedCalloutBoxes.length; j++) {
+            const b = placedCalloutBoxes[j];
+            if (x0 < b[2] && x1 > b[0] && y0 < b[3] && y1 > b[1]) {
+              overlapped = true;
+              break;
+            }
+          }
+          if (overlapped) {
+            el.style.opacity = '0';
+            continue;
+          }
+
+          placedCalloutBoxes.push([x0, y0, x1, y1]);
+          const fadeStart = maxD * 0.72;
+          const fade = d <= fadeStart ? 1 : Math.max(0, 1 - (d - fadeStart) / (maxD - fadeStart));
+          el.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -100%)`;
+          el.style.opacity = ((c.kind === 'peak' ? 0.98 : 0.92) * fade).toFixed(3);
+        }
+      }
     };
 
     rafId = requestAnimationFrame(animate);
@@ -672,14 +1046,19 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
         });
         if (cancelled) return;
 
+        const activeDensity = forestDensityRef.current;
+        const tForest0 = performance.now();
         const forestData = generateChunkedTreePlacements({
           grid,
           splatData: masks.splatData,
           splatSize: masks.size,
           pistes,
           tracks: activeResort.tracks,
-          canopyMap
+          resortId: activeResort.resortId,
+          canopyMap,
+          density: activeDensity
         });
+        const forestBuildMs = Math.round(performance.now() - tForest0);
         if (cancelled) return;
 
         setLoadedWorld({
@@ -687,9 +1066,12 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
           grid,
           pistes,
           infra,
+          canopyMap,
           splatData: masks.splatData,
           splatSize: masks.size,
           forestData,
+          forestDensity: activeDensity,
+          forestBuildMs,
           hasRealChm: Boolean(masks.hasRealChm)
         });
         setBuildStatus(null);
@@ -708,7 +1090,32 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
     };
   }, [activeResort?.resortId]);
 
-  // 3. Populate Three.js Scene when LoadedWorld is ready
+  // 2b. Regenerate forest chunks immediately on density preset changes without re-fetching DEM/CHM
+  useEffect(() => {
+    setLoadedWorld((prev) => {
+      if (!prev || prev.forestDensity === forestDensity) return prev;
+      const t0 = performance.now();
+      const forestData = generateChunkedTreePlacements({
+        grid: prev.grid,
+        splatData: prev.splatData,
+        splatSize: prev.splatSize,
+        pistes: prev.pistes,
+        tracks: activeResort?.tracks ?? [],
+        resortId: prev.resortId,
+        canopyMap: prev.canopyMap,
+        density: forestDensity
+      });
+      const forestBuildMs = Math.round(performance.now() - t0);
+      return {
+        ...prev,
+        forestData,
+        forestDensity,
+        forestBuildMs
+      };
+    });
+  }, [forestDensity]);
+
+  // 3a. Populate Three.js Terrain when LoadedWorld grid/splat changes
   useEffect(() => {
     const ctx = threeRef.current;
     if (!ctx || !loadedWorld) return;
@@ -719,11 +1126,6 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
       disposeObject3D(ctx.terrain.mesh);
       ctx.terrain = null;
     }
-    if (ctx.forest) {
-      ctx.scene.remove(ctx.forest.group);
-      ctx.forest.dispose();
-      ctx.forest = null;
-    }
 
     const preset = ALPINE_LIGHTING_PRESETS[lightingPreset];
     const terrain = createTerrainMesh({
@@ -732,20 +1134,42 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
       splatSize: loadedWorld.splatSize,
       preset,
       exaggeration: exagRef.current,
+      deciduousMix: getResortDeciduousMix(loadedWorld.resortId),
       shadowSystem: ctx.shadowSystem
     });
+    terrain.material.uniforms.uFogDensity.value = computeAlpineFogDensity(
+      preset.fogDensity,
+      fogLevelRef.current
+    );
     ctx.scene.add(terrain.mesh);
     ctx.terrain = terrain;
+  }, [loadedWorld?.grid, loadedWorld?.splatData]);
 
+  // 3b. Populate Three.js Forest Chunks when forestData updates (resort switch or density toggle)
+  useEffect(() => {
+    const ctx = threeRef.current;
+    if (!ctx || !loadedWorld) return;
+
+    if (ctx.forest) {
+      ctx.scene.remove(ctx.forest.group);
+      ctx.forest.dispose();
+      ctx.forest = null;
+    }
+
+    const preset = ALPINE_LIGHTING_PRESETS[lightingPreset];
     const forest = createChunkedConiferForest({
       chunks: loadedWorld.forestData.chunks,
       minEleM: loadedWorld.grid.minEleM,
       exaggeration: exagRef.current,
       preset
     });
+    forest.material.uniforms.uFogDensity.value = computeAlpineFogDensity(
+      preset.fogDensity,
+      fogLevelRef.current
+    );
     ctx.scene.add(forest.group);
     ctx.forest = forest;
-  }, [loadedWorld]);
+  }, [loadedWorld?.forestData]);
 
   // 4. Rebuild Infrastructure & Track Ribbons on exaggeration / track / colorMode changes
   useEffect(() => {
@@ -773,6 +1197,7 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
     });
     ctx.infraGroup.add(lifts.group);
     ctx.updateChairlifts = lifts.updateAnimation;
+    ctx.sampleLiftCable = lifts.sampleLiftCable;
 
     const buildings = createBuildingsMesh({
       grid: loadedWorld.grid,
@@ -787,7 +1212,7 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
       exaggeration: terrainExaggeration
     });
     ctx.infraGroup.add(trailProps);
-  }, [loadedWorld, terrainExaggeration, activeResort?.tracks]);
+  }, [loadedWorld?.grid, terrainExaggeration, activeResort?.tracks]);
 
   useEffect(() => {
     const ctx = threeRef.current;
@@ -808,14 +1233,25 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
       hideChairlifts,
       exaggeration: terrainExaggeration
     });
-    ctx.tracksGroup.add(ribbons);
-  }, [loadedWorld, tracksInResort, selectedTrack, selectedRun, colorMode, hideChairlifts, terrainExaggeration]);
+    ctx.tracksGroup.add(ribbons.group);
+    ctx.setRibbonOpacity = ribbons.setOpacityScale;
+    const initOpacity =
+      playbackRef.current.cameraMode === 'free'
+        ? 1.0
+        : povRibbonModeRef.current === 'full'
+        ? 1.0
+        : povRibbonModeRef.current === 'fade'
+        ? 0.22
+        : 0.0;
+    ribbons.setOpacityScale(initOpacity);
+  }, [loadedWorld?.grid, tracksInResort, selectedTrack, selectedRun, colorMode, hideChairlifts, terrainExaggeration]);
 
-  // 5. Update Lighting Preset smoothly without rebuilding geometry
+  // 5. Update Lighting Preset & Fog Level smoothly without rebuilding geometry
   useEffect(() => {
     const ctx = threeRef.current;
     if (!ctx) return;
     const p = ALPINE_LIGHTING_PRESETS[lightingPreset];
+    const effectiveFogDensity = computeAlpineFogDensity(p.fogDensity, fogLevel);
     ctx.dirLight.position.copy(p.sunDir).multiplyScalar(1000);
 
     if (ctx.sky) {
@@ -832,7 +1268,7 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
       u.uAmbientColor.value.copy(p.ambientColor);
       u.uShadowTint.value.copy(p.shadowTint);
       u.uFogColor.value.copy(p.fogColor);
-      u.uFogDensity.value = p.fogDensity;
+      u.uFogDensity.value = effectiveFogDensity;
       u.uShadowStretch.value = p.shadowStretch;
       u.uSparkle.value = p.sparkle;
     }
@@ -843,11 +1279,11 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
       u.uAmbientColor.value.copy(p.ambientColor);
       u.uShadowTint.value.copy(p.shadowTint);
       u.uFogColor.value.copy(p.fogColor);
-      u.uFogDensity.value = p.fogDensity;
+      u.uFogDensity.value = effectiveFogDensity;
       u.uTreeDark.value.copy(p.treeDark);
       u.uTreeSnow.value.copy(p.treeSnow);
     }
-  }, [lightingPreset]);
+  }, [lightingPreset, fogLevel]);
 
   // 6. Frame camera on selectedRun / selectedTrack / activeResort when in Free Orbit
   useEffect(() => {
@@ -876,7 +1312,7 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
       cz + span * 0.72
     );
     ctx.camTween.active = true;
-  }, [loadedWorld, activeResort?.resortId, selectedTrack?.id, selectedRun?.runNumber, terrainExaggeration]);
+  }, [loadedWorld?.resortId, activeResort?.resortId, selectedTrack?.id, selectedRun?.runNumber, terrainExaggeration]);
 
   // 7. Keyboard shortcuts during active 3D POV replay
   useEffect(() => {
@@ -903,6 +1339,9 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
         e.preventDefault();
         const nextMode = playbackRef.current.cameraMode === 'pov' ? 'chase' : 'pov';
         playbackRef.current.setCameraMode(nextMode);
+      } else if (e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
+        setPovRibbonMode((m) => (m === 'fade' ? 'off' : m === 'off' ? 'full' : 'fade'));
       }
     };
 
@@ -948,7 +1387,35 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
           </button>
         </div>
       ) : (
-        <div ref={containerRef} className="leaflet-map-container alpine-3d-canvas" />
+        <>
+          <div ref={containerRef} className="leaflet-map-container alpine-3d-canvas" />
+          <div className="alpine-callouts-layer" aria-hidden="true">
+            {callouts.map((c) => (
+              <div
+                key={c.id}
+                ref={(el) => {
+                  if (el) calloutElsRef.current.set(c.id, el);
+                  else calloutElsRef.current.delete(c.id);
+                }}
+                className={`alpine-callout-pin kind-${c.kind}`}
+                style={{ opacity: 0 }}
+              >
+                <div className="alpine-callout-pill">
+                  {c.kind === 'peak' && <span className="callout-badge-icon">▲</span>}
+                  {c.kind === 'lift' && <span className="callout-badge-icon">🚡</span>}
+                  {c.kind === 'trail' && (
+                    <span
+                      className={`callout-diff-dot diff-${c.difficulty ?? 'blue'}`}
+                    />
+                  )}
+                  <span className="callout-label">{c.label}</span>
+                  {c.sublabel && <span className="callout-sublabel">{c.sublabel}</span>}
+                </div>
+                <span className="alpine-callout-stem" />
+              </div>
+            ))}
+          </div>
+        </>
       )}
 
       <MapOverlayControls
@@ -976,6 +1443,12 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
         onChangeAlpineLighting={setLightingPreset}
         showFlurries={showFlurries}
         onToggleFlurries={() => setShowFlurries((v) => !v)}
+        showLabels={showLabels}
+        onToggleLabels={() => setShowLabels((v) => !v)}
+        forestDensity={forestDensity}
+        onCycleForestDensity={cycleForestDensity}
+        fogLevel={fogLevel}
+        onChangeFogLevel={onChangeFogLevel}
       />
 
       {buildStatus && !webglError && (
@@ -1075,6 +1548,20 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
               </div>
             )}
 
+            <button
+              className={`pov-hud-btn ribbon ${povRibbonMode !== 'full' ? 'active' : ''}`}
+              onClick={() =>
+                setPovRibbonMode((m) => (m === 'fade' ? 'off' : m === 'off' ? 'full' : 'fade'))
+              }
+              title="Cycle GPS ribbon in POV/Chase: Fade / Off / Full (R)"
+            >
+              {povRibbonMode === 'full'
+                ? 'Ribbon: Full'
+                : povRibbonMode === 'fade'
+                ? 'Ribbon: Fade'
+                : 'Ribbon: Off'}
+            </button>
+
             <div className="pov-speed-pills">
               {playback.availableSpeeds.map((spd) => (
                 <button
@@ -1098,10 +1585,21 @@ export const Alpine3DCanvas: React.FC<Alpine3DCanvasProps> = ({
         </div>
       )}
 
-      {!webglError && !povFrame && loadedWorld && (
-        <div className="ml-controls-hint">
+      {!webglError && loadedWorld && (
+        <div
+          ref={perfPillRef}
+          className="ml-controls-hint"
+          data-fps="60"
+          data-tris="0"
+          data-calls="0"
+          data-trees={String(loadedWorld.forestData.totalTrees)}
+          data-build-ms={String(loadedWorld.forestBuildMs)}
+          data-density={loadedWorld.forestDensity}
+        >
           {activeResort?.resortName}: {loadedWorld.forestData.totalTrees.toLocaleString()} 3D trees
-          {loadedWorld.hasRealChm ? ' (1m CHM)' : ''} • Drag to orbit, right-drag to pan, scroll to zoom
+          {loadedWorld.hasRealChm ? ' (1m CHM)' : ''} •{' '}
+          <span ref={perfStatsSpanRef}>-- FPS</span>
+          {!povFrame && ' • Drag to orbit, right-drag to pan, scroll to zoom'}
         </div>
       )}
     </div>

@@ -3,6 +3,7 @@ import {
   ColorMode,
   CompactPoint,
   FilterState,
+  FogLevel,
   MapLayerId,
   MapViewMode,
   ResortPisteWay,
@@ -78,6 +79,9 @@ export const App: React.FC = () => {
   const [units, setUnits] = useState<UnitSystem>(() =>
     readStoredPref('skitrax.units', 'imperial', ['imperial', 'metric'] as const)
   );
+  const [fogLevel, setFogLevel] = useState<FogLevel>(() =>
+    readStoredPref('skitrax.fogLevel', 'light', ['off', 'light', 'medium', 'heavy'] as const)
+  );
   const [showPisteOverlay, setShowPisteOverlay] = useState<boolean>(true);
 
   const [hoveredPoint, setHoveredPoint] = useState<CompactPoint | null>(null);
@@ -96,10 +100,11 @@ export const App: React.FC = () => {
       localStorage.setItem('skitrax.colorMode', colorMode);
       localStorage.setItem('skitrax.mapLayer', mapLayer);
       localStorage.setItem('skitrax.units', units);
+      localStorage.setItem('skitrax.fogLevel', fogLevel);
     } catch {
       // ignore
     }
-  }, [mapViewMode, colorMode, mapLayer, units]);
+  }, [mapViewMode, colorMode, mapLayer, units, fogLevel]);
 
   const showToast = useCallback((text: string, isError = false) => {
     setToast({ text, isError });
@@ -471,9 +476,21 @@ export const App: React.FC = () => {
 
           <div className="map-and-drawer-column">
             {mapViewMode === 'alpine' ? (
-              <Alpine3DCanvas {...sharedMapProps} hoveredPoint={hoveredPoint} playback={playback} />
+              <Alpine3DCanvas
+                {...sharedMapProps}
+                hoveredPoint={hoveredPoint}
+                playback={playback}
+                fogLevel={fogLevel}
+                onChangeFogLevel={setFogLevel}
+              />
             ) : mapViewMode === '3d' ? (
-              <Map3DCanvas {...sharedMapProps} hoveredPoint={hoveredPoint} playback={playback} />
+              <Map3DCanvas
+                {...sharedMapProps}
+                hoveredPoint={hoveredPoint}
+                playback={playback}
+                fogLevel={fogLevel}
+                onChangeFogLevel={setFogLevel}
+              />
             ) : (
               <MapCanvas {...sharedMapProps} />
             )}

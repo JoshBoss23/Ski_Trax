@@ -3,6 +3,7 @@ import maplibregl from 'maplibre-gl';
 import {
   ColorMode,
   CompactPoint,
+  FogLevel,
   MapLayerId,
   MapViewMode,
   ResortCluster,
@@ -47,6 +48,8 @@ interface Map3DCanvasProps {
   onToggleChairlifts: () => void;
   hoveredPoint: CompactPoint | null;
   playback: TrackPlaybackController;
+  fogLevel: FogLevel;
+  onChangeFogLevel: (level: FogLevel) => void;
   units: UnitSystem;
   isLoadingGeometry: boolean;
 }
@@ -86,10 +89,49 @@ const BASE_TILE_CONFIG: Record<
   }
 };
 
+const MAPLIBRE_FOG_BLEND: Record<
+  FogLevel,
+  {
+    dark: { horizon: number; ground: number };
+    daylight: { horizon: number; ground: number };
+  }
+> = {
+  off: { dark: { horizon: 0, ground: 0 }, daylight: { horizon: 0, ground: 0 } },
+  light: { dark: { horizon: 0.25, ground: 0.14 }, daylight: { horizon: 0.30, ground: 0.18 } },
+  medium: { dark: { horizon: 0.45, ground: 0.28 }, daylight: { horizon: 0.52, ground: 0.34 } },
+  heavy: { dark: { horizon: 0.65, ground: 0.45 }, daylight: { horizon: 0.75, ground: 0.52 } }
+};
+
+function buildMapLibreSky(
+  mapLayer: MapLayerId,
+  fogLevel: FogLevel
+): NonNullable<maplibregl.StyleSpecification['sky']> {
+  const blends = MAPLIBRE_FOG_BLEND[fogLevel];
+  if (mapLayer === 'dark-alpine') {
+    return {
+      'sky-color': '#0b1930',
+      'sky-horizon-blend': 0.5,
+      'horizon-color': '#1e3a5f',
+      'horizon-fog-blend': blends.dark.horizon,
+      'fog-color': '#13243d',
+      'fog-ground-blend': blends.dark.ground
+    };
+  }
+  return {
+    'sky-color': '#4a86c8',
+    'sky-horizon-blend': 0.55,
+    'horizon-color': '#c9dff2',
+    'horizon-fog-blend': blends.daylight.horizon,
+    'fog-color': '#dce8f4',
+    'fog-ground-blend': blends.daylight.ground
+  };
+}
+
 function buildBaseStyle(
   mapLayer: MapLayerId,
   showPisteOverlay: boolean,
-  terrainExaggeration: number
+  terrainExaggeration: number,
+  fogLevel: FogLevel
 ): maplibregl.StyleSpecification {
   const cfg = BASE_TILE_CONFIG[mapLayer];
   const sources: maplibregl.StyleSpecification['sources'] = {
@@ -196,24 +238,7 @@ function buildBaseStyle(
     }
   );
 
-  const sky: maplibregl.StyleSpecification['sky'] =
-    mapLayer === 'dark-alpine'
-      ? {
-          'sky-color': '#0b1930',
-          'sky-horizon-blend': 0.5,
-          'horizon-color': '#1e3a5f',
-          'horizon-fog-blend': 0.65,
-          'fog-color': '#13243d',
-          'fog-ground-blend': 0.45
-        }
-      : {
-          'sky-color': '#4a86c8',
-          'sky-horizon-blend': 0.55,
-          'horizon-color': '#c9dff2',
-          'horizon-fog-blend': 0.75,
-          'fog-color': '#dce8f4',
-          'fog-ground-blend': 0.52
-        };
+  const sky = buildMapLibreSky(mapLayer, fogLevel);
 
   return {
     version: 8,
@@ -247,6 +272,8 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
   onToggleChairlifts,
   hoveredPoint,
   playback,
+  fogLevel,
+  onChangeFogLevel,
   units,
   isLoadingGeometry
 }) => {
@@ -451,7 +478,7 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
     try {
       const map = new maplibregl.Map({
         container: containerRef.current,
-        style: buildBaseStyle(mapLayer, showPisteOverlay, terrainExaggeration),
+        style: buildBaseStyle(mapLayer, showPisteOverlay, terrainExaggeration, fogLevel),
         center: [-98.5, 42.5],
         zoom: 3.5,
         pitch: 0,
@@ -578,8 +605,15 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
-    map.setStyle(buildBaseStyle(mapLayer, showPisteOverlay, terrainExaggeration));
+    map.setStyle(buildBaseStyle(mapLayer, showPisteOverlay, terrainExaggeration, fogLevel));
   }, [mapLayer, showPisteOverlay]);
+
+  // Update sky/fog smoothly without reloading tiles
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    map.setSky(buildMapLibreSky(mapLayer, fogLevel));
+  }, [mapLayer, fogLevel, mapReady]);
 
   // Update terrain exaggeration smoothly
   useEffect(() => {
@@ -1021,6 +1055,8 @@ export const Map3DCanvas: React.FC<Map3DCanvasProps> = ({
         onStartPovReplay={() =>
           playback.isPovActive ? playback.exitPovReplay() : playback.startPovReplay('pov')
         }
+        fogLevel={fogLevel}
+        onChangeFogLevel={onChangeFogLevel}
       />
 
       {!webglError && povFrame && (

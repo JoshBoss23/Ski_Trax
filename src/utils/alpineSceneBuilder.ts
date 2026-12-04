@@ -1,16 +1,20 @@
 import * as THREE from 'three';
 import {
   ColorMode,
+  FogLevel,
   ResortInfraData,
   ResortLiftWay,
   ResortPisteWay,
+  SkiRunDifficulty,
   SkiRunSegment,
-  SkiTrackDataset
+  SkiTrackDataset,
+  UnitSystem
 } from '../types/gpx';
-import { getPointColor } from './resorts';
+import { formatAltitude, getPointColor } from './resorts';
 import {
   DemGrid,
   TreeChunk,
+  TreePlacement,
   latLonToLocalXZ,
   mulberry32,
   sampleElevation
@@ -69,6 +73,20 @@ export const ALPINE_LIGHTING_PRESETS: Record<AlpineLightingPresetId, AlpineLight
     sparkle: 1.1
   }
 };
+
+export const ALPINE_FOG_PRESETS: Record<
+  FogLevel,
+  { label: string; shortLabel: string; densityScale: number }
+> = {
+  off: { label: 'No Fog (Bluebird)', shortLabel: 'Off', densityScale: 0 },
+  light: { label: 'Light Alpine Haze', shortLabel: 'Light', densityScale: 0.35 },
+  medium: { label: 'Moderate Haze', shortLabel: 'Med', densityScale: 0.65 },
+  heavy: { label: 'Heavy Mountain Mist', shortLabel: 'Heavy', densityScale: 1.0 }
+};
+
+export function computeAlpineFogDensity(baseDensity: number, fogLevel: FogLevel): number {
+  return baseDensity * ALPINE_FOG_PRESETS[fogLevel].densityScale;
+}
 
 const ACES_GLSL = `
   vec3 acesToneMap(vec3 x) {
@@ -181,6 +199,23 @@ export function createSkyDome(preset: AlpineLightingConfig): {
       uniform vec3 uSunDir;
       uniform vec3 uSunColor;
 
+      float hash21(vec2 p) {
+        p = fract(p * vec2(127.1, 311.7));
+        p += dot(p, p + 34.17);
+        return fract(p.x * p.y);
+      }
+
+      float noise2(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+
       void main() {
         vec3 rd = normalize(vDir);
         vec3 sunD = normalize(uSunDir);
@@ -190,6 +225,18 @@ export function createSkyDome(preset: AlpineLightingConfig): {
         float sunDot = max(dot(rd, sunD), 0.0);
         sky += uSunColor * pow(max(sunDot, 1e-4), 14.0) * 0.25;
         sky += uSunColor * pow(max(sunDot, 1e-4), 260.0) * 0.90;
+
+        // High-altitude wind-stretched cirrus cloud wisps
+        if (rd.y > 0.03) {
+          vec2 cloudUv = rd.xz / max(rd.y + 0.14, 0.14) * 1.15;
+          vec2 stretchUv = vec2(cloudUv.x * 1.0, cloudUv.y * 2.6);
+          float c1 = noise2(stretchUv);
+          float c2 = noise2(stretchUv * 2.35 + vec2(3.7, -1.9));
+          float cloudVal = c1 * 0.65 + c2 * 0.35;
+          float cloudAmt = smoothstep(0.52, 0.86, cloudVal) * smoothstep(0.03, 0.24, rd.y);
+          vec3 cloudCol = mix(uSkyHorizon * 1.05, uSunColor * 1.08, 0.45 + 0.45 * sunDot);
+          sky = mix(sky, cloudCol, cloudAmt * 0.42);
+        }
 
         float horizonFade = smoothstep(0.06, -0.14, rd.y);
         sky = mix(sky, uFogColor, horizonFade);
@@ -209,13 +256,22 @@ export function createTerrainMesh(options: {
   splatSize: number;
   preset: AlpineLightingConfig;
   exaggeration: number;
+  deciduousMix?: number;
   shadowSystem?: AlpineShadowSystem;
 }): {
   mesh: THREE.Mesh;
   material: THREE.ShaderMaterial;
   splatTexture: THREE.DataTexture;
 } {
-  const { grid, splatData, splatSize, preset, exaggeration, shadowSystem } = options;
+  const {
+    grid,
+    splatData,
+    splatSize,
+    preset,
+    exaggeration,
+    deciduousMix = 0,
+    shadowSystem
+  } = options;
   const { cols, rows, minX, minZ, widthM, depthM, elevationsM, minEleM } = grid;
 
   const vertCount = cols * rows;
@@ -314,6 +370,7 @@ export function createTerrainMesh(options: {
       uFogDensity: { value: preset.fogDensity },
       uShadowStretch: { value: preset.shadowStretch },
       uSparkle: { value: preset.sparkle },
+      uDeciduousMix: { value: deciduousMix },
       uShadowMap: { value: shadowSystem ? shadowSystem.depthTexture : null },
       uShadowMatrix: { value: shadowSystem ? shadowSystem.matrix : new THREE.Matrix4() },
       uHasShadowMap: { value: shadowSystem ? 1.0 : 0.0 },
@@ -363,6 +420,7 @@ export function createTerrainMesh(options: {
       uniform float uFogDensity;
       uniform float uShadowStretch;
       uniform float uSparkle;
+      uniform float uDeciduousMix;
       uniform float uHasShadowMap;
       uniform float uShadowTexel;
 
@@ -437,20 +495,30 @@ export function createTerrainMesh(options: {
         float bumpX = (noise2(vWorldPos.xz * 0.24) - 0.5) * bumpAmp;
         float bumpZ = (noise2(vWorldPos.xz * 0.24 + vec2(5.7, 2.3)) - 0.5) * bumpAmp;
 
+        // Close-range snow sastrugi / wind-drift micro-relief (0..95 m)
+        float closeFade = (1.0 - smoothstep(25.0, 95.0, dist)) * grazeFade;
+        float sastrugiAmp = mix(0.16, 0.04, groomedMask) * closeFade;
+        float sastrugiX = (noise2(vec2(vWorldPos.x * 1.15, vWorldPos.z * 0.42)) - 0.5) * sastrugiAmp;
+        float sastrugiZ = (noise2(vec2(vWorldPos.x * 0.42 + 7.1, vWorldPos.z * 1.15 + 3.4)) - 0.5) * sastrugiAmp;
+
         // Fine fractal terrain detail on ridges
         float fineX = (noise2(vWorldPos.xz * 0.055) - 0.5) * 0.14;
         float fineZ = (noise2(vWorldPos.xz * 0.055 + vec2(11.3, 4.1)) - 0.5) * 0.14;
 
         vec3 microN = normalize(N + vec3(
-          trailPerp.x * cordDeriv + bumpX + fineX,
+          trailPerp.x * cordDeriv + bumpX + sastrugiX + fineX,
           0.0,
-          trailPerp.y * cordDeriv + bumpZ + fineZ
+          trailPerp.y * cordDeriv + bumpZ + sastrugiZ + fineZ
         ));
 
-        // Exposed granite/shale rock on steep cliffs
+        // Exposed granite/volcanic cliff strata & windblown snow ledges on steep faces
         float rockMask = smoothstep(0.77, 0.58, N.y);
         float strata = noise2(vec2(vWorldPos.x * 0.16, vEleM * 0.35 + vWorldPos.z * 0.08));
-        vec3 rockCol = mix(vec3(0.18, 0.21, 0.26), vec3(0.37, 0.40, 0.46), strata);
+        float crag = noise2(vWorldPos.xz * 0.45 + vec2(0.0, vEleM * 0.55));
+        vec3 baseRock = mix(vec3(0.14, 0.16, 0.21), vec3(0.42, 0.41, 0.44), strata);
+        baseRock *= mix(0.68, 1.10, crag);
+        float ledgeSnow = smoothstep(0.62, 0.82, crag) * smoothstep(0.50, 0.72, N.y);
+        vec3 rockCol = mix(baseRock, vec3(0.88, 0.92, 0.97), ledgeSnow * 0.75);
 
         // Snow albedo (groomed corduroy vs choppy off-piste)
         float snowGrain = noise2(vWorldPos.xz * 0.65);
@@ -460,13 +528,18 @@ export function createTerrainMesh(options: {
         vec3 albedo = mix(snowCol, rockCol, rockMask);
 
         // Distant forest canopy ground fill so far mountain flanks read densely wooded
-        float distForestBlend = smoothstep(130.0, 520.0, dist);
-        float canopyMottle = noise2(vWorldPos.xz * 0.14);
-        vec3 distantForestCol = mix(vec3(0.07, 0.16, 0.12), vec3(0.56, 0.66, 0.75), canopyMottle * 0.50);
+        float distForestBlend = smoothstep(65.0, 300.0, dist);
+        float canopyMottle = mix(noise2(vWorldPos.xz * 0.12), noise2(vWorldPos.xz * 0.26), 0.55);
+        vec3 baseForestCol = mix(
+          vec3(0.07, 0.16, 0.12),
+          vec3(0.24, 0.21, 0.20),
+          uDeciduousMix * (0.65 + 0.35 * canopyMottle)
+        );
+        vec3 distantForestCol = mix(baseForestCol, vec3(0.56, 0.66, 0.75), canopyMottle * 0.45);
         albedo = mix(
           albedo,
           distantForestCol,
-          smoothstep(0.24, 0.78, canopyHere) * distForestBlend * 0.72 * (1.0 - rockMask)
+          smoothstep(0.20, 0.74, canopyHere) * distForestBlend * 0.82 * (1.0 - rockMask)
         );
 
         // Canopy-driven tree-line cast shadows across runs (outer zone)
@@ -489,7 +562,7 @@ export function createTerrainMesh(options: {
         float shadowFactor = min(hwShadow, mix(splatShadow, 1.0, frustumWeight * 0.55));
 
         // Forest floor ambient occlusion
-        float forestAO = 1.0 - 0.34 * smoothstep(0.25, 0.85, canopyHere) * (1.0 - rockMask);
+        float forestAO = 1.0 - 0.46 * smoothstep(0.22, 0.80, canopyHere) * (1.0 - rockMask);
 
         float NdotL = dot(microN, L);
         float wrapDiff = clamp((NdotL + 0.22) / 1.22, 0.0, 1.0);
@@ -521,7 +594,7 @@ export function createTerrainMesh(options: {
         color = acesToneMap(color * 0.95);
 
         // Exponential distance haze matching sky dome
-        float fogAmt = 1.0 - exp(-pow(max(dist * uFogDensity, 1e-4), 1.38));
+        float fogAmt = uFogDensity > 0.0 ? 1.0 - exp(-pow(max(dist * uFogDensity, 1e-4), 1.38)) : 0.0;
         color = mix(color, uFogColor, clamp(fogAmt, 0.0, 1.0));
 
         outColor = vec4(color, 1.0);
@@ -545,6 +618,21 @@ function createPineBoughTexture(): THREE.CanvasTexture | null {
 
   ctx.clearRect(0, 0, size, size);
   const rand = mulberry32(7331);
+
+  // Shaded dense interior foliage bed along the bough spine so closeups read thick and lush
+  const coreGrad = ctx.createLinearGradient(0, size - 16, 0, 20);
+  coreGrad.addColorStop(0, 'rgba(13, 41, 27, 0.92)');
+  coreGrad.addColorStop(0.65, 'rgba(18, 54, 35, 0.88)');
+  coreGrad.addColorStop(1, 'rgba(26, 72, 46, 0.72)');
+  ctx.fillStyle = coreGrad;
+  ctx.beginPath();
+  ctx.moveTo(size * 0.5, 22);
+  ctx.quadraticCurveTo(size * 0.86, size * 0.44, size * 0.82, size - 24);
+  ctx.lineTo(size * 0.5, size - 14);
+  ctx.lineTo(size * 0.18, size - 24);
+  ctx.quadraticCurveTo(size * 0.14, size * 0.44, size * 0.5, 22);
+  ctx.closePath();
+  ctx.fill();
 
   // Central woody bough stem (v=0 is bottom y=496, v=1 is tip y=20)
   ctx.strokeStyle = '#3a281a';
@@ -628,18 +716,36 @@ function createPineBoughTexture(): THREE.CanvasTexture | null {
   return tex;
 }
 
-function buildFeatheryConiferGeometry(): THREE.BufferGeometry {
-  const pos: number[] = [];
-  const norm: number[] = [];
-  const uvs: number[] = [];
-  const meta: number[] = []; // part (0=bark, 2=feathery bough), radial01, height01
-  const idx: number[] = [];
-  const MAX_H = 9.2;
+interface ConiferCrownConfig {
+  offsetX: number;
+  offsetZ: number;
+  scaleW: number;
+  scaleH: number;
+  coreTiers: number;
+  frondTiers: number[];
+  baseLen: number;
+  yStart: number;
+}
+
+function appendConiferCrownGeometry(
+  pos: number[],
+  norm: number[],
+  uvs: number[],
+  meta: number[],
+  idx: number[],
+  cfg: ConiferCrownConfig,
+  maxH: number
+) {
+  const { offsetX, offsetZ, scaleW, scaleH, coreTiers, frondTiers, baseLen, yStart } = cfg;
+  const H = maxH * scaleH;
 
   const pushTri = (
     a: [number, number, number],
     b: [number, number, number],
     c: [number, number, number],
+    nA: [number, number, number],
+    nB: [number, number, number],
+    nC: [number, number, number],
     uvA: [number, number],
     uvB: [number, number],
     uvC: [number, number],
@@ -648,36 +754,27 @@ function buildFeatheryConiferGeometry(): THREE.BufferGeometry {
     rB: number,
     rC: number
   ) => {
-    const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
-    const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
-    let nx = uy * vz - uz * vy;
-    let ny = uz * vx - ux * vz;
-    let nz = ux * vy - uy * vx;
-    const nLen = Math.hypot(nx, ny, nz) || 1.0;
-    nx /= nLen;
-    ny /= nLen;
-    nz /= nLen;
-
     const base = pos.length / 3;
     const pts = [a, b, c];
+    const ns = [nA, nB, nC];
     const uvsArr = [uvA, uvB, uvC];
     const rads = [rA, rB, rC];
     for (let k = 0; k < 3; k++) {
       const p = pts[k];
       pos.push(p[0], p[1], p[2]);
-      norm.push(nx, ny, nz);
+      norm.push(ns[k][0], ns[k][1], ns[k][2]);
       uvs.push(uvsArr[k][0], uvsArr[k][1]);
-      meta.push(partVal, rads[k], Math.min(1, Math.max(0, p[1] / MAX_H)));
+      meta.push(partVal, rads[k], Math.min(1, Math.max(0, p[1] / maxH)));
     }
     idx.push(base, base + 1, base + 2);
   };
 
-  // Tapered 6-sided trunk
+  // Tapered 6-sided trunk anchored to crown offset
   const trunkRings = [
-    { y: 0.0, r: 0.34 },
-    { y: 1.4, r: 0.23 },
-    { y: 4.8, r: 0.13 },
-    { y: 8.6, r: 0.04 }
+    { y: 0.0, r: 0.34 * scaleW },
+    { y: 1.4 * scaleH, r: 0.23 * scaleW },
+    { y: 4.8 * scaleH, r: 0.13 * scaleW },
+    { y: 8.6 * scaleH, r: 0.04 * scaleW }
   ];
   const tSegs = 6;
   for (let ri = 0; ri < trunkRings.length - 1; ri++) {
@@ -686,84 +783,210 @@ function buildFeatheryConiferGeometry(): THREE.BufferGeometry {
     for (let s = 0; s < tSegs; s++) {
       const a0 = (s / tSegs) * Math.PI * 2;
       const a1 = ((s + 1) / tSegs) * Math.PI * 2;
-      const p00: [number, number, number] = [Math.cos(a0) * r0.r, r0.y, Math.sin(a0) * r0.r];
-      const p10: [number, number, number] = [Math.cos(a1) * r0.r, r0.y, Math.sin(a1) * r0.r];
-      const p01: [number, number, number] = [Math.cos(a0) * r1.r, r1.y, Math.sin(a0) * r1.r];
-      const p11: [number, number, number] = [Math.cos(a1) * r1.r, r1.y, Math.sin(a1) * r1.r];
-      pushTri(p00, p01, p10, [0.5, 0.1], [0.5, 0.2], [0.5, 0.1], 0, 0, 0, 0);
-      pushTri(p10, p01, p11, [0.5, 0.1], [0.5, 0.2], [0.5, 0.2], 0, 0, 0, 0);
+      const n0: [number, number, number] = [Math.cos(a0), 0.12, Math.sin(a0)];
+      const n1: [number, number, number] = [Math.cos(a1), 0.12, Math.sin(a1)];
+      const p00: [number, number, number] = [offsetX + Math.cos(a0) * r0.r, r0.y, offsetZ + Math.sin(a0) * r0.r];
+      const p10: [number, number, number] = [offsetX + Math.cos(a1) * r0.r, r0.y, offsetZ + Math.sin(a1) * r0.r];
+      const p01: [number, number, number] = [offsetX + Math.cos(a0) * r1.r, r1.y, offsetZ + Math.sin(a0) * r1.r];
+      const p11: [number, number, number] = [offsetX + Math.cos(a1) * r1.r, r1.y, offsetZ + Math.sin(a1) * r1.r];
+      pushTri(p00, p01, p10, n0, n0, n1, [0.5, 0.1], [0.5, 0.2], [0.5, 0.1], 0, 0, 0, 0);
+      pushTri(p10, p01, p11, n1, n0, n1, [0.5, 0.1], [0.5, 0.2], [0.5, 0.2], 0, 0, 0, 0);
     }
   }
 
-  const rotY = (p: [number, number, number], c: number, s: number): [number, number, number] => [
-    p[0] * c - p[2] * s,
+  // Sculpted 3D inner evergreen skirts (part = 1.0: solid needle grain + upper snow mass)
+  const coneSegs = 6;
+  for (let tier = 0; tier < coreTiers; tier++) {
+    const t = tier / Math.max(1, coreTiers);
+    const yBot = (0.55 + t * 5.6) * scaleH;
+    const yTop = Math.min(H, yBot + (3.65 - t * 1.1) * scaleH);
+    const rBot = (2.45 * (1 - t * 0.64)) * scaleW;
+    const rTop = (tier === coreTiers - 1 ? 0.08 : 0.42 * (1 - t * 0.5)) * scaleW;
+    const twist = tier * 0.52;
+
+    for (let s = 0; s < coneSegs; s++) {
+      const a0 = twist + (s / coneSegs) * Math.PI * 2;
+      const a1 = twist + ((s + 1) / coneSegs) * Math.PI * 2;
+      const wob0 = 0.90 + 0.18 * Math.sin(tier * 2.7 + s * 2.1);
+      const wob1 = 0.90 + 0.18 * Math.sin(tier * 2.7 + (s + 1) * 2.1);
+      const nLen = Math.hypot(0.88, 0.47);
+      const n0: [number, number, number] = [(Math.cos(a0) * 0.88) / nLen, 0.47 / nLen, (Math.sin(a0) * 0.88) / nLen];
+      const n1: [number, number, number] = [(Math.cos(a1) * 0.88) / nLen, 0.47 / nLen, (Math.sin(a1) * 0.88) / nLen];
+
+      const p00: [number, number, number] = [offsetX + Math.cos(a0) * rBot * wob0, yBot, offsetZ + Math.sin(a0) * rBot * wob0];
+      const p10: [number, number, number] = [offsetX + Math.cos(a1) * rBot * wob1, yBot, offsetZ + Math.sin(a1) * rBot * wob1];
+      const p01: [number, number, number] = [offsetX + Math.cos(a0) * rTop, yTop, offsetZ + Math.sin(a0) * rTop];
+      const p11: [number, number, number] = [offsetX + Math.cos(a1) * rTop, yTop, offsetZ + Math.sin(a1) * rTop];
+
+      pushTri(p00, p01, p10, n0, n0, n1, [0.2, 0.2], [0.5, 0.8], [0.8, 0.2], 1.0, 0.85, 0.45, 0.85);
+      pushTri(p10, p01, p11, n1, n0, n1, [0.8, 0.2], [0.5, 0.8], [0.8, 0.8], 1.0, 0.85, 0.45, 0.45);
+    }
+  }
+
+  const rotYOff = (p: [number, number, number], c: number, s: number): [number, number, number] => [
+    offsetX + p[0] * c - p[2] * s,
     p[1],
-    p[0] * s + p[2] * c
+    offsetZ + p[0] * s + p[2] * c
   ];
 
-  // 7 staggered whorls of bent 3D bough cards + crossed vertical cards (low skirt seals eye level)
-  const numTiers = 7;
-  const tierFronds = [6, 6, 5, 5, 5, 4, 4];
+  // Staggered outer whorls of curved feathered 3D spruce/hemlock fronds (part = 2.0)
+  const numTiers = frondTiers.length;
   for (let tier = 0; tier < numTiers; tier++) {
-    const t = tier / (numTiers - 1);
-    const yBase = 0.85 + t * 7.1;
-    const rTrunk = 0.24 * (1 - t) + 0.04 * t;
-    const numFronds = tierFronds[tier];
-    const baseLen = (1 - t * 0.76) * 2.95;
-    const droopBase = baseLen * (0.44 - 0.14 * t);
+    const t = tier / Math.max(1, numTiers - 1);
+    const yBase = (yStart + t * 6.95) * scaleH;
+    const rTrunk = (0.24 * (1 - t) + 0.04 * t) * scaleW;
+    const numFronds = frondTiers[tier];
+    const tLen = (1 - t * 0.74) * baseLen * scaleW;
+    const droopBase = tLen * (0.42 - 0.12 * t);
 
     for (let j = 0; j < numFronds; j++) {
       const yaw =
         (j / numFronds) * Math.PI * 2 +
         tier * 2.39996 +
         0.24 * Math.sin(tier * 3.1 + j * 1.7);
-      const len = baseLen * (0.85 + 0.26 * Math.sin(tier * 5.3 + j * 2.9));
-      const w = len * 0.72;
+      const len = tLen * (0.86 + 0.26 * Math.sin(tier * 5.3 + j * 2.9));
+      const w = len * 0.78;
       const droop = droopBase * (0.85 + 0.25 * Math.cos(tier * 2.1 + j * 1.9));
-
       const c = Math.cos(yaw);
       const s = Math.sin(yaw);
 
-      // Pitched 2-segment bough card (curved downward with outer tip curl)
-      const rL0 = rotY([rTrunk * 0.7, yBase + 0.05, -w * 0.42], c, s);
-      const rR0 = rotY([rTrunk * 0.7, yBase + 0.05, w * 0.42], c, s);
-      const mL = rotY([rTrunk + len * 0.48, yBase - droop * 0.36, -w * 0.5], c, s);
-      const mC = rotY([rTrunk + len * 0.48, yBase - droop * 0.22 + 0.14, 0], c, s);
-      const mR = rotY([rTrunk + len * 0.48, yBase - droop * 0.36, w * 0.5], c, s);
-      const tL = rotY([rTrunk + len, yBase - droop * 0.78, -w * 0.36], c, s);
-      const tR = rotY([rTrunk + len, yBase - droop * 0.78, w * 0.36], c, s);
+      const pushFrondTri = (
+        a: [number, number, number],
+        b: [number, number, number],
+        cc: [number, number, number],
+        uvA: [number, number],
+        uvB: [number, number],
+        uvC: [number, number],
+        rA: number,
+        rB: number,
+        rC: number
+      ) => {
+        const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+        const vx = cc[0] - a[0], vy = cc[1] - a[1], vz = cc[2] - a[2];
+        let nx = uy * vz - uz * vy;
+        let ny = uz * vx - ux * vz;
+        let nz = ux * vy - uy * vx;
+        const nl = Math.hypot(nx, ny, nz) || 1;
+        const nVec: [number, number, number] = [nx / nl, ny / nl, nz / nl];
+        pushTri(a, b, cc, nVec, nVec, nVec, uvA, uvB, uvC, 2.0, rA, rB, rC);
+      };
 
-      // Inner V-roof
-      pushTri(rL0, mC, mL, [0.05, 0.02], [0.5, 0.52], [0.0, 0.52], 2, 0.15, 0.55, 0.6);
-      pushTri(rL0, rR0, mC, [0.05, 0.02], [0.95, 0.02], [0.5, 0.52], 2, 0.15, 0.15, 0.55);
-      pushTri(rR0, mR, mC, [0.95, 0.02], [1.0, 0.52], [0.5, 0.52], 2, 0.15, 0.6, 0.55);
-      // Outer drooping segment
-      pushTri(mL, mC, tL, [0.0, 0.52], [0.5, 0.52], [0.12, 1.0], 2, 0.6, 0.55, 1.0);
-      pushTri(mC, tR, tL, [0.5, 0.52], [0.88, 1.0], [0.12, 1.0], 2, 0.55, 1.0, 1.0);
-      pushTri(mC, mR, tR, [0.5, 0.52], [1.0, 0.52], [0.88, 1.0], 2, 0.55, 0.6, 1.0);
+      const rL0 = rotYOff([rTrunk * 0.7, yBase + 0.05, -w * 0.44], c, s);
+      const rR0 = rotYOff([rTrunk * 0.7, yBase + 0.05, w * 0.44], c, s);
+      const mL = rotYOff([rTrunk + len * 0.48, yBase - droop * 0.34, -w * 0.54], c, s);
+      const mC = rotYOff([rTrunk + len * 0.48, yBase - droop * 0.2 + 0.14, 0], c, s);
+      const mR = rotYOff([rTrunk + len * 0.48, yBase - droop * 0.34, w * 0.54], c, s);
+      const tL = rotYOff([rTrunk + len, yBase - droop * 0.76, -w * 0.38], c, s);
+      const tR = rotYOff([rTrunk + len, yBase - droop * 0.76, w * 0.38], c, s);
 
-      // Crossed tilted vertical needle card for side-profile thickness
-      const vTop0 = rotY([rTrunk * 0.7, yBase + w * 0.28, 0.04], c, s);
-      const vBot0 = rotY([rTrunk * 0.7, yBase - w * 0.22, -0.04], c, s);
-      const vTop1 = rotY([rTrunk + len * 0.92, yBase - droop * 0.68 + w * 0.18, 0.04], c, s);
-      const vBot1 = rotY([rTrunk + len * 0.92, yBase - droop * 0.68 - w * 0.18, -0.04], c, s);
-      pushTri(vBot0, vTop0, vTop1, [0.08, 0.05], [0.92, 0.05], [0.85, 0.98], 2, 0.15, 0.15, 0.95);
-      pushTri(vBot0, vTop1, vBot1, [0.08, 0.05], [0.85, 0.98], [0.15, 0.98], 2, 0.15, 0.95, 0.95);
+      pushFrondTri(rL0, mC, mL, [0.05, 0.02], [0.5, 0.52], [0.0, 0.52], 0.15, 0.55, 0.6);
+      pushFrondTri(rL0, rR0, mC, [0.05, 0.02], [0.95, 0.02], [0.5, 0.52], 0.15, 0.15, 0.55);
+      pushFrondTri(rR0, mR, mC, [0.95, 0.02], [1.0, 0.52], [0.5, 0.52], 0.15, 0.6, 0.55);
+      pushFrondTri(mL, mC, tL, [0.0, 0.52], [0.5, 0.52], [0.12, 1.0], 0.6, 0.55, 1.0);
+      pushFrondTri(mC, tR, tL, [0.5, 0.52], [0.88, 1.0], [0.12, 1.0], 0.55, 1.0, 1.0);
+      pushFrondTri(mC, mR, tR, [0.5, 0.52], [1.0, 0.52], [0.88, 1.0], 0.55, 0.6, 1.0);
     }
   }
 
   // Crown spire crossed cards
-  for (let s = 0; s < 2; s++) {
-    const ang = s * Math.PI * 0.5 + 0.3;
+  for (let sp = 0; sp < 2; sp++) {
+    const ang = sp * Math.PI * 0.5 + 0.3;
     const c = Math.cos(ang);
     const sn = Math.sin(ang);
-    const pBL = rotY([-0.52, 7.9, 0], c, sn);
-    const pBR = rotY([0.52, 7.9, 0], c, sn);
-    const pTL = rotY([-0.26, MAX_H, 0], c, sn);
-    const pTR = rotY([0.26, MAX_H, 0], c, sn);
-    pushTri(pBL, pBR, pTR, [0.08, 0.05], [0.92, 0.05], [0.82, 0.98], 2, 0.5, 0.5, 0.9);
-    pushTri(pBL, pTR, pTL, [0.08, 0.05], [0.82, 0.98], [0.18, 0.98], 2, 0.5, 0.9, 0.9);
+    const pBL = rotYOff([-0.58 * scaleW, 7.6 * scaleH, 0], c, sn);
+    const pBR = rotYOff([0.58 * scaleW, 7.6 * scaleH, 0], c, sn);
+    const pTL = rotYOff([-0.28 * scaleW, H, 0], c, sn);
+    const pTR = rotYOff([0.28 * scaleW, H, 0], c, sn);
+    const nSp: [number, number, number] = [-sn * 0.6, 0.72, c * 0.6];
+    pushTri(pBL, pBR, pTR, nSp, nSp, nSp, [0.08, 0.05], [0.92, 0.05], [0.82, 0.98], 2.0, 0.5, 0.5, 0.9);
+    pushTri(pBL, pTR, pTL, nSp, nSp, nSp, [0.08, 0.05], [0.82, 0.98], [0.18, 0.98], 2.0, 0.5, 0.9, 0.9);
   }
+}
+
+function buildFeatheryConiferGeometry(): THREE.BufferGeometry {
+  const pos: number[] = [];
+  const norm: number[] = [];
+  const uvs: number[] = [];
+  const meta: number[] = [];
+  const idx: number[] = [];
+
+  appendConiferCrownGeometry(
+    pos,
+    norm,
+    uvs,
+    meta,
+    idx,
+    {
+      offsetX: 0,
+      offsetZ: 0,
+      scaleW: 1.0,
+      scaleH: 1.0,
+      coreTiers: 4,
+      frondTiers: [6, 5, 5, 4, 4],
+      baseLen: 3.25,
+      yStart: 0.65
+    },
+    9.2
+  );
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('aMeta', new THREE.Float32BufferAttribute(meta, 3));
+  geo.setIndex(idx);
+  return geo;
+}
+
+/**
+ * High-volume twin-crown Pacific Northwest hemlock/fir archetype (~1.85x canopy footprint per instance).
+ */
+function buildBroadHemlockClusterGeometry(): THREE.BufferGeometry {
+  const pos: number[] = [];
+  const norm: number[] = [];
+  const uvs: number[] = [];
+  const meta: number[] = [];
+  const idx: number[] = [];
+
+  // Broad primary crown
+  appendConiferCrownGeometry(
+    pos,
+    norm,
+    uvs,
+    meta,
+    idx,
+    {
+      offsetX: 0,
+      offsetZ: 0,
+      scaleW: 1.18,
+      scaleH: 1.0,
+      coreTiers: 4,
+      frondTiers: [5, 5, 4, 4],
+      baseLen: 3.55,
+      yStart: 0.55
+    },
+    9.2
+  );
+
+  // Interlocking secondary shoulder tree packed inside the same GPU instance
+  appendConiferCrownGeometry(
+    pos,
+    norm,
+    uvs,
+    meta,
+    idx,
+    {
+      offsetX: 1.45,
+      offsetZ: 0.85,
+      scaleW: 0.78,
+      scaleH: 0.74,
+      coreTiers: 2,
+      frondTiers: [4, 4, 3],
+      baseLen: 3.05,
+      yStart: 0.55
+    },
+    9.2
+  );
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
@@ -785,6 +1008,16 @@ function createCrossedPineTexture(): THREE.CanvasTexture | null {
 
   ctx.clearRect(0, 0, size, size);
   const rand = mulberry32(9103);
+
+  // Soft dark-spruce scalloped cone backing underneath branches so LOD 1 silhouettes stay lush & solid
+  ctx.fillStyle = 'rgba(11, 34, 21, 0.86)';
+  ctx.beginPath();
+  ctx.moveTo(size * 0.5, 22);
+  ctx.lineTo(size * 0.82, size - 32);
+  ctx.lineTo(size * 0.5, size - 22);
+  ctx.lineTo(size * 0.18, size - 32);
+  ctx.closePath();
+  ctx.fill();
 
   // Dark woody trunk (flipY=true => canvas bottom y=510 is v=0 base, top y=10 is v=1 spire)
   ctx.fillStyle = '#3a2719';
@@ -882,63 +1115,421 @@ function createCrossedPineTexture(): THREE.CanvasTexture | null {
   return tex;
 }
 
+function appendLod1Cone(
+  pos: number[],
+  norm: number[],
+  uvs: number[],
+  meta: number[],
+  idx: number[],
+  offsetX: number,
+  offsetZ: number,
+  radius: number,
+  height: number,
+  maxH: number
+) {
+  const nLen = Math.hypot(0.88, 0.47);
+  const dirs: Array<[number, number]> = [
+    [1, 0],
+    [0, 1],
+    [-1, 0],
+    [0, -1]
+  ];
+  const tip: [number, number, number] = [offsetX, height, offsetZ];
+  const nTip: [number, number, number] = [0, 1, 0];
+
+  for (let s = 0; s < 4; s++) {
+    const d0 = dirs[s];
+    const d1 = dirs[(s + 1) % 4];
+    const p0: [number, number, number] = [offsetX + d0[0] * radius, 0.2, offsetZ + d0[1] * radius];
+    const p1: [number, number, number] = [offsetX + d1[0] * radius, 0.2, offsetZ + d1[1] * radius];
+    const n0: [number, number, number] = [(d0[0] * 0.88) / nLen, 0.47 / nLen, (d0[1] * 0.88) / nLen];
+    const n1: [number, number, number] = [(d1[0] * 0.88) / nLen, 0.47 / nLen, (d1[1] * 0.88) / nLen];
+
+    const base = pos.length / 3;
+    const triPts = [p0, p1, tip];
+    const triNs = [n0, n1, nTip];
+    const triUvs: Array<[number, number]> = [[0.2, 0.1], [0.8, 0.1], [0.5, 0.9]];
+    const triRads = [0.88, 0.88, 0.45];
+    for (let k = 0; k < 3; k++) {
+      pos.push(triPts[k][0], triPts[k][1], triPts[k][2]);
+      norm.push(triNs[k][0], triNs[k][1], triNs[k][2]);
+      uvs.push(triUvs[k][0], triUvs[k][1]);
+      meta.push(1.0, triRads[k], Math.min(1, Math.max(0, triPts[k][1] / maxH)));
+    }
+    idx.push(base, base + 1, base + 2);
+  }
+}
+
+function appendLod1CrossedCards(
+  pos: number[],
+  norm: number[],
+  uvs: number[],
+  meta: number[],
+  idx: number[],
+  planeCount: number,
+  halfW: number,
+  height: number
+) {
+  for (let p = 0; p < planeCount; p++) {
+    const ang = (p * Math.PI) / planeCount;
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    const nLenEdge = Math.hypot(0.78, 0.62) || 1;
+    const nxL = (-ca * 0.78) / nLenEdge;
+    const nzL = (-sa * 0.78) / nLenEdge;
+    const nxR = (ca * 0.78) / nLenEdge;
+    const nzR = (sa * 0.78) / nLenEdge;
+    const nyE = 0.62 / nLenEdge;
+
+    const base = pos.length / 3;
+    const verts: Array<[number, number, number, number, number, number, number, number, number]> = [
+      [-ca * halfW, 0, -sa * halfW, nxL, nyE, nzL, 0.0, 0.0, 0.95],
+      [0, 0, 0, 0, 1, 0, 0.5, 0.0, 0.28],
+      [ca * halfW, 0, sa * halfW, nxR, nyE, nzR, 1.0, 0.0, 0.95],
+      [-ca * halfW, height, -sa * halfW, nxL, nyE, nzL, 0.0, 1.0, 0.95],
+      [0, height, 0, 0, 1, 0, 0.5, 1.0, 0.28],
+      [ca * halfW, height, sa * halfW, nxR, nyE, nzR, 1.0, 1.0, 0.95]
+    ];
+
+    for (const vtx of verts) {
+      pos.push(vtx[0], vtx[1], vtx[2]);
+      norm.push(vtx[3], vtx[4], vtx[5]);
+      uvs.push(vtx[6], vtx[7]);
+      meta.push(3.0, vtx[8], vtx[1] / height);
+    }
+
+    idx.push(
+      base + 0, base + 1, base + 4,
+      base + 0, base + 4, base + 3,
+      base + 1, base + 2, base + 5,
+      base + 1, base + 5, base + 4
+    );
+  }
+}
+
 /**
- * 12-triangle crossed-card mid/far pine geometry (3 vertical planes at 0, 60, 120 deg)
- * with conical outward-upward normals so mid-range slopes read lush without planar seams.
+ * 16-triangle volumetric LOD 1 conifer (4-sided solid 3D snow-cone core + 2 crossed ragged cards).
  */
 function buildCrossedCardConiferGeometry(): THREE.BufferGeometry {
   const pos: number[] = [];
   const norm: number[] = [];
   const uvs: number[] = [];
-  const meta: number[] = []; // part=3.0 (crossed card), radial01, height01
+  const meta: number[] = [];
+  const idx: number[] = [];
+  const H = 9.2;
+
+  appendLod1Cone(pos, norm, uvs, meta, idx, 0, 0, 2.65, H, H);
+  appendLod1CrossedCards(pos, norm, uvs, meta, idx, 2, 3.35, H);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('aMeta', new THREE.Float32BufferAttribute(meta, 3));
+  geo.setIndex(idx);
+  return geo;
+}
+
+/**
+ * 20-triangle volumetric LOD 1 broad twin-hemlock cluster (primary + offset shoulder 3D cones + broad card).
+ */
+function buildBroadLod1HemlockGeometry(): THREE.BufferGeometry {
+  const pos: number[] = [];
+  const norm: number[] = [];
+  const uvs: number[] = [];
+  const meta: number[] = [];
+  const idx: number[] = [];
+  const H = 9.2;
+
+  appendLod1Cone(pos, norm, uvs, meta, idx, 0, 0, 3.25, H, H);
+  appendLod1Cone(pos, norm, uvs, meta, idx, 1.45, 0.85, 2.15, 6.9, H);
+  appendLod1CrossedCards(pos, norm, uvs, meta, idx, 1, 3.9, H);
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('aMeta', new THREE.Float32BufferAttribute(meta, 3));
+  geo.setIndex(idx);
+  return geo;
+}
+
+function createWinterDeciduousTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const size = 512;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.clearRect(0, 0, size, size);
+  const rand = mulberry32(5519);
+
+  // Tapered main hardwood trunk (flipY=true => y=510 base, y=0 crown top)
+  ctx.strokeStyle = '#473c34';
+  ctx.lineWidth = 22;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(size * 0.5, size - 2);
+  ctx.quadraticCurveTo(size * 0.48, size * 0.80, size * 0.505, size * 0.64);
+  ctx.stroke();
+
+  const drawLimb = (
+    x: number,
+    y: number,
+    ang: number,
+    len: number,
+    thick: number,
+    depth: number
+  ) => {
+    const ex = x + Math.sin(ang) * len;
+    const ey = y - Math.cos(ang) * len;
+    const midX = (x + ex) * 0.5 + (rand() - 0.5) * len * 0.14;
+    const midY = (y + ey) * 0.5 - len * 0.04;
+
+    ctx.strokeStyle =
+      depth <= 1
+        ? '#483d35'
+        : depth === 2
+        ? rand() > 0.45
+          ? '#594e45'
+          : '#3f352e'
+        : rand() > 0.5
+        ? '#6f665e'
+        : '#544a42';
+    ctx.lineWidth = Math.max(1.4, thick);
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.quadraticCurveTo(midX, midY, ex, ey);
+    ctx.stroke();
+
+    // Subtle winter frost/snow rime clinging along upper limb edges
+    if (depth <= 2) {
+      ctx.strokeStyle = `rgba(244, 249, 255, ${(0.70 + rand() * 0.22).toFixed(2)})`;
+      ctx.lineWidth = Math.max(1.5, thick * 0.34);
+      ctx.beginPath();
+      ctx.moveTo(x, y - thick * 0.26);
+      ctx.quadraticCurveTo(midX, midY - thick * 0.28, ex, ey - thick * 0.22);
+      ctx.stroke();
+    }
+
+    if (depth >= 4 || len < 14) return;
+    const branches = depth <= 1 ? 3 : 2;
+    for (let b = 0; b < branches; b++) {
+      const spread =
+        branches === 3
+          ? (b - 1) * (0.44 + rand() * 0.16)
+          : (b === 0 ? -1 : 1) * (0.34 + rand() * 0.26);
+      const startFrac = 0.58 + rand() * 0.42;
+      const sx = x + (ex - x) * startFrac;
+      const sy = y + (ey - y) * startFrac;
+      drawLimb(
+        sx,
+        sy,
+        ang + spread + (rand() - 0.5) * 0.14,
+        len * (0.64 + rand() * 0.14),
+        thick * 0.62,
+        depth + 1
+      );
+    }
+  };
+
+  // Vase-shaped spreading primary maple/birch limbs from main fork
+  const primaryAngles = [-0.62, -0.22, 0.20, 0.60];
+  for (let i = 0; i < primaryAngles.length; i++) {
+    const forkY = size * (0.66 - (i === 1 || i === 2 ? 0.04 : 0));
+    drawLimb(
+      size * 0.5 + (i - 1.5) * 4,
+      forkY,
+      primaryAngles[i] + (rand() - 0.5) * 0.12,
+      118 + rand() * 24,
+      12.5,
+      1
+    );
+  }
+  // Fine secondary twigs filling lower/mid/upper crown silhouette
+  for (let i = 0; i < 10; i++) {
+    const ang = -0.90 + i * 0.20 + (rand() - 0.5) * 0.12;
+    drawLimb(size * 0.5, size * (0.58 - (i % 3) * 0.05), ang, 88 + rand() * 26, 5.4, 2);
+  }
+  // Subtle frost flecks in upper twig haze so deciduous stands read fuller at distance
+  for (let i = 0; i < 36; i++) {
+    const a = rand() * Math.PI * 2;
+    const rad = Math.sqrt(rand()) * size * 0.34;
+    const fx = size * 0.5 + Math.cos(a) * rad * 1.15;
+    const fy = size * 0.36 + Math.sin(a) * rad * 0.78;
+    ctx.fillStyle = `rgba(219, 234, 254, ${(0.24 + rand() * 0.24).toFixed(2)})`;
+    ctx.beginPath();
+    ctx.arc(fx, fy, 1.8 + rand() * 2.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * LOD 0 winter hardwood tree: tapered 3D woody trunk + 3 primary limbs + 4 crossed branch-crown cards.
+ */
+function buildDeciduousHardwoodGeometry(): THREE.BufferGeometry {
+  const pos: number[] = [];
+  const norm: number[] = [];
+  const uvs: number[] = [];
+  const meta: number[] = []; // part (0=bark, 4=deciduous crown card), radial01, height01
+  const idx: number[] = [];
+  const H = 9.2;
+
+  const pushTri = (
+    a: [number, number, number],
+    b: [number, number, number],
+    c: [number, number, number],
+    nA: [number, number, number],
+    nB: [number, number, number],
+    nC: [number, number, number],
+    uvA: [number, number],
+    uvB: [number, number],
+    uvC: [number, number],
+    partVal: number,
+    rA: number,
+    rB: number,
+    rC: number
+  ) => {
+    const base = pos.length / 3;
+    const pts = [a, b, c];
+    const ns = [nA, nB, nC];
+    const uvsArr = [uvA, uvB, uvC];
+    const rads = [rA, rB, rC];
+    for (let k = 0; k < 3; k++) {
+      pos.push(pts[k][0], pts[k][1], pts[k][2]);
+      norm.push(ns[k][0], ns[k][1], ns[k][2]);
+      uvs.push(uvsArr[k][0], uvsArr[k][1]);
+      meta.push(partVal, rads[k], Math.min(1, Math.max(0, pts[k][1] / H)));
+    }
+    idx.push(base, base + 1, base + 2);
+  };
+
+  // Tapered 6-sided lower woody trunk (0..4.0 m)
+  const rings = [
+    { y: 0.0, r: 0.36 },
+    { y: 1.8, r: 0.24 },
+    { y: 4.0, r: 0.12 }
+  ];
+  const segs = 6;
+  for (let ri = 0; ri < rings.length - 1; ri++) {
+    const r0 = rings[ri];
+    const r1 = rings[ri + 1];
+    for (let s = 0; s < segs; s++) {
+      const a0 = (s / segs) * Math.PI * 2;
+      const a1 = ((s + 1) / segs) * Math.PI * 2;
+      const n0: [number, number, number] = [Math.cos(a0), 0.15, Math.sin(a0)];
+      const n1: [number, number, number] = [Math.cos(a1), 0.15, Math.sin(a1)];
+      const p00: [number, number, number] = [Math.cos(a0) * r0.r, r0.y, Math.sin(a0) * r0.r];
+      const p10: [number, number, number] = [Math.cos(a1) * r0.r, r0.y, Math.sin(a1) * r0.r];
+      const p01: [number, number, number] = [Math.cos(a0) * r1.r, r1.y, Math.sin(a0) * r1.r];
+      const p11: [number, number, number] = [Math.cos(a1) * r1.r, r1.y, Math.sin(a1) * r1.r];
+      pushTri(p00, p01, p10, n0, n0, n1, [0.5, 0.1], [0.5, 0.25], [0.5, 0.1], 0, 0, 0, 0);
+      pushTri(p10, p01, p11, n1, n0, n1, [0.5, 0.1], [0.5, 0.25], [0.5, 0.25], 0, 0, 0, 0);
+    }
+  }
+
+  // 3 primary angled 3D limb stubs spreading from upper trunk
+  for (let b = 0; b < 3; b++) {
+    const ang = (b * Math.PI * 2) / 3 + 0.4;
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    const y0 = 2.9 + b * 0.25;
+    const y1 = 5.4 + b * 0.2;
+    const rOut = 1.15;
+    const perpX = -sa * 0.08;
+    const perpZ = ca * 0.08;
+    const a: [number, number, number] = [ca * 0.12 - perpX, y0, sa * 0.12 - perpZ];
+    const bPt: [number, number, number] = [ca * 0.12 + perpX, y0, sa * 0.12 + perpZ];
+    const cPt: [number, number, number] = [ca * rOut + perpX * 0.4, y1, sa * rOut + perpZ * 0.4];
+    const dPt: [number, number, number] = [ca * rOut - perpX * 0.4, y1, sa * rOut - perpZ * 0.4];
+    const nUp: [number, number, number] = [ca * 0.5, 0.86, sa * 0.5];
+    pushTri(a, cPt, bPt, nUp, nUp, nUp, [0.5, 0.2], [0.5, 0.3], [0.5, 0.2], 0, 0.2, 0.4, 0.2);
+    pushTri(a, dPt, cPt, nUp, nUp, nUp, [0.5, 0.2], [0.5, 0.3], [0.5, 0.3], 0, 0.2, 0.4, 0.4);
+  }
+
+  // 4 intersecting winter crown cards spanning y=0..9.2m (u=0..1, v=0..1)
+  const halfW = 3.8;
+  for (let p = 0; p < 4; p++) {
+    const ang = (p * Math.PI) / 4;
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    const nLenEdge = Math.hypot(0.75, 0.66) || 1;
+    const nL: [number, number, number] = [(-ca * 0.75) / nLenEdge, 0.66 / nLenEdge, (-sa * 0.75) / nLenEdge];
+    const nR: [number, number, number] = [(ca * 0.75) / nLenEdge, 0.66 / nLenEdge, (sa * 0.75) / nLenEdge];
+    const nC: [number, number, number] = [0, 1, 0];
+
+    const bl: [number, number, number] = [-ca * halfW, 0, -sa * halfW];
+    const bc: [number, number, number] = [0, 0, 0];
+    const br: [number, number, number] = [ca * halfW, 0, sa * halfW];
+    const tl: [number, number, number] = [-ca * halfW, H, -sa * halfW];
+    const tc: [number, number, number] = [0, H, 0];
+    const tr: [number, number, number] = [ca * halfW, H, sa * halfW];
+
+    pushTri(bl, bc, tc, nL, nC, nC, [0, 0], [0.5, 0], [0.5, 1], 4.0, 0.95, 0.3, 0.3);
+    pushTri(bl, tc, tl, nL, nC, nL, [0, 0], [0.5, 1], [0, 1], 4.0, 0.95, 0.3, 0.95);
+    pushTri(bc, br, tr, nC, nR, nR, [0.5, 0], [1, 0], [1, 1], 4.0, 0.3, 0.95, 0.95);
+    pushTri(bc, tr, tc, nC, nR, nC, [0.5, 0], [1, 1], [0.5, 1], 4.0, 0.3, 0.95, 0.3);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('aMeta', new THREE.Float32BufferAttribute(meta, 3));
+  geo.setIndex(idx);
+  return geo;
+}
+
+/**
+ * 12-triangle crossed-card LOD 1 winter deciduous silhouette (3 planes at 0, 60, 120 deg).
+ */
+function buildCrossedCardDeciduousGeometry(): THREE.BufferGeometry {
+  const pos: number[] = [];
+  const norm: number[] = [];
+  const uvs: number[] = [];
+  const meta: number[] = []; // part=4.0, radial01, height01
   const idx: number[] = [];
 
   const H = 9.2;
-  const halfW = 2.7;
+  const halfW = 3.85;
 
   for (let p = 0; p < 3; p++) {
     const ang = (p * Math.PI) / 3;
     const ca = Math.cos(ang);
     const sa = Math.sin(ang);
-
-    const outLx = -ca * 0.78;
-    const outLz = -sa * 0.78;
-    const outRx = ca * 0.78;
-    const outLzR = sa * 0.78;
-    const nLenEdge = Math.hypot(0.78, 0.62) || 1;
-
+    const nLenEdge = Math.hypot(0.75, 0.66) || 1;
     const base = pos.length / 3;
-    // 6 vertices per plane: BL, BC, BR, TL, TC, TR (2 quads = 4 tris -> 12 tris total)
-    const verts: Array<{
-      x: number;
-      y: number;
-      z: number;
-      nx: number;
-      ny: number;
-      nz: number;
-      u: number;
-      v: number;
-      rad: number;
-    }> = [
+
+    const verts = [
       {
         x: -ca * halfW,
         y: 0,
         z: -sa * halfW,
-        nx: outLx / nLenEdge,
-        ny: 0.62 / nLenEdge,
-        nz: outLz / nLenEdge,
+        nx: (-ca * 0.75) / nLenEdge,
+        ny: 0.66 / nLenEdge,
+        nz: (-sa * 0.75) / nLenEdge,
         u: 0.0,
         v: 0.0,
         rad: 0.95
       },
-      { x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0, u: 0.5, v: 0.0, rad: 0.28 },
+      { x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0, u: 0.5, v: 0.0, rad: 0.3 },
       {
         x: ca * halfW,
         y: 0,
         z: sa * halfW,
-        nx: outRx / nLenEdge,
-        ny: 0.62 / nLenEdge,
-        nz: outLzR / nLenEdge,
+        nx: (ca * 0.75) / nLenEdge,
+        ny: 0.66 / nLenEdge,
+        nz: (sa * 0.75) / nLenEdge,
         u: 1.0,
         v: 0.0,
         rad: 0.95
@@ -947,21 +1538,21 @@ function buildCrossedCardConiferGeometry(): THREE.BufferGeometry {
         x: -ca * halfW,
         y: H,
         z: -sa * halfW,
-        nx: outLx / nLenEdge,
-        ny: 0.62 / nLenEdge,
-        nz: outLz / nLenEdge,
+        nx: (-ca * 0.75) / nLenEdge,
+        ny: 0.66 / nLenEdge,
+        nz: (-sa * 0.75) / nLenEdge,
         u: 0.0,
         v: 1.0,
         rad: 0.95
       },
-      { x: 0, y: H, z: 0, nx: 0, ny: 1, nz: 0, u: 0.5, v: 1.0, rad: 0.28 },
+      { x: 0, y: H, z: 0, nx: 0, ny: 1, nz: 0, u: 0.5, v: 1.0, rad: 0.3 },
       {
         x: ca * halfW,
         y: H,
         z: sa * halfW,
-        nx: outRx / nLenEdge,
-        ny: 0.62 / nLenEdge,
-        nz: outLzR / nLenEdge,
+        nx: (ca * 0.75) / nLenEdge,
+        ny: 0.66 / nLenEdge,
+        nz: (sa * 0.75) / nLenEdge,
         u: 1.0,
         v: 1.0,
         rad: 0.95
@@ -972,10 +1563,9 @@ function buildCrossedCardConiferGeometry(): THREE.BufferGeometry {
       pos.push(vtx.x, vtx.y, vtx.z);
       norm.push(vtx.nx, vtx.ny, vtx.nz);
       uvs.push(vtx.u, vtx.v);
-      meta.push(3.0, vtx.rad, vtx.y / H);
+      meta.push(4.0, vtx.rad, vtx.y / H);
     }
 
-    // Left quad (BL, BC, TC, TL) + Right quad (BC, BR, TR, TC)
     idx.push(
       base + 0, base + 1, base + 4,
       base + 0, base + 4, base + 3,
@@ -1016,6 +1606,7 @@ export function createChunkedConiferForest(options: {
   const group = new THREE.Group();
   const branchTexture = createPineBoughTexture();
   const cardTexture = createCrossedPineTexture();
+  const deciduousTexture = createWinterDeciduousTexture();
 
   const treeVertexShader = `
     in vec3 aMeta;
@@ -1030,7 +1621,7 @@ export function createChunkedConiferForest(options: {
     out float vTint;
 
     void main() {
-      float widthMul = 0.90 + 0.22 * fract(iSeed * 3.71);
+      float widthMul = 1.04 + 0.24 * fract(iSeed * 3.71);
       float heightMul = 0.93 + 0.14 * fract(iSeed * 7.13);
 
       vec3 p = vec3(position.x * widthMul, position.y * heightMul, position.z * widthMul);
@@ -1065,6 +1656,7 @@ export function createChunkedConiferForest(options: {
       uTime: { value: 0 },
       uBranchMap: { value: branchTexture },
       uCardMap: { value: cardTexture },
+      uDeciduousMap: { value: deciduousTexture },
       uSunDir: { value: preset.sunDir.clone() },
       uSunColor: { value: preset.sunColor.clone() },
       uAmbientColor: { value: preset.ambientColor.clone() },
@@ -1087,6 +1679,7 @@ export function createChunkedConiferForest(options: {
 
       uniform sampler2D uBranchMap;
       uniform sampler2D uCardMap;
+      uniform sampler2D uDeciduousMap;
       uniform vec3 uSunDir;
       uniform vec3 uSunColor;
       uniform vec3 uAmbientColor;
@@ -1132,6 +1725,15 @@ export function createChunkedConiferForest(options: {
         if (vMeta.x < 0.5) {
           float furrow = noise3(vec3(vWorldPos.x * 7.0, vWorldPos.y * 2.0, vWorldPos.z * 7.0));
           albedo = mix(vec3(0.11, 0.07, 0.05), vec3(0.24, 0.16, 0.11), furrow) * mix(0.65, 1.0, vMeta.z);
+        } else if (vMeta.x > 3.5) {
+          vec4 tex = texture(uDeciduousMap, vUv);
+          if (tex.a < 0.30) discard;
+          float frost = smoothstep(0.68, 0.92, tex.b) * smoothstep(0.62, 0.88, tex.r);
+          vec3 mapleBark = vec3(0.24, 0.20, 0.17);
+          vec3 birchBark = vec3(0.46, 0.44, 0.42);
+          vec3 twigCol = mix(mapleBark, birchBark, fract(vTint * 2.3)) * (0.68 + 0.65 * tex.g);
+          snowWeight = clamp(frost * mix(0.65, 1.1, vMeta.z), 0.0, 0.92);
+          albedo = mix(twigCol, uTreeSnow, snowWeight);
         } else if (vMeta.x > 2.5) {
           vec4 tex = texture(uCardMap, vUv);
           if (tex.a < 0.38) discard;
@@ -1163,7 +1765,7 @@ export function createChunkedConiferForest(options: {
         }
 
         float NdotL = dot(N, L);
-        float wrapAmt = vMeta.x > 2.5 ? 0.46 : 0.36;
+        float wrapAmt = vMeta.x > 3.5 ? 0.48 : vMeta.x > 2.5 ? 0.46 : 0.36;
         float diff = clamp((NdotL + wrapAmt) / (1.0 + wrapAmt), 0.0, 1.0);
         float coreAO = vMeta.x < 0.5 ? 0.55 : mix(0.30, 1.0, smoothstep(0.05, 0.85, vMeta.y));
         float skirtAO = mix(0.48, 1.0, vMeta.z);
@@ -1176,7 +1778,7 @@ export function createChunkedConiferForest(options: {
 
         color = acesToneMap(color * 0.95);
 
-        float fogAmt = 1.0 - exp(-pow(max(dist * uFogDensity, 1e-4), 1.38));
+        float fogAmt = uFogDensity > 0.0 ? 1.0 - exp(-pow(max(dist * uFogDensity, 1e-4), 1.38)) : 0.0;
         color = mix(color, uFogColor, clamp(fogAmt, 0.0, 1.0));
         outColor = vec4(color, 1.0);
       }
@@ -1192,7 +1794,8 @@ export function createChunkedConiferForest(options: {
     uniforms: {
       uTime: material.uniforms.uTime,
       uBranchMap: { value: branchTexture },
-      uCardMap: { value: cardTexture }
+      uCardMap: { value: cardTexture },
+      uDeciduousMap: { value: deciduousTexture }
     },
     vertexShader: treeVertexShader,
     fragmentShader: `
@@ -1201,8 +1804,11 @@ export function createChunkedConiferForest(options: {
       out vec4 outColor;
       uniform sampler2D uBranchMap;
       uniform sampler2D uCardMap;
+      uniform sampler2D uDeciduousMap;
       void main() {
-        if (vMeta.x > 2.5) {
+        if (vMeta.x > 3.5) {
+          if (texture(uDeciduousMap, vUv).a < 0.30) discard;
+        } else if (vMeta.x > 2.5) {
           if (texture(uCardMap, vUv).a < 0.38) discard;
         } else if (vMeta.x > 1.5 && texture(uBranchMap, vUv).a < 0.42) {
           discard;
@@ -1212,8 +1818,12 @@ export function createChunkedConiferForest(options: {
     `
   });
 
-  const lod0BaseGeo = buildFeatheryConiferGeometry();
-  const lod1BaseGeo = buildCrossedCardConiferGeometry();
+  const con0BaseGeo = buildFeatheryConiferGeometry();
+  const con1BaseGeo = buildCrossedCardConiferGeometry();
+  const broad0BaseGeo = buildBroadHemlockClusterGeometry();
+  const broad1BaseGeo = buildBroadLod1HemlockGeometry();
+  const dec0BaseGeo = buildDeciduousHardwoodGeometry();
+  const dec1BaseGeo = buildCrossedCardDeciduousGeometry();
 
   const makeChunkGeo = (
     base: THREE.BufferGeometry,
@@ -1229,8 +1839,10 @@ export function createChunkedConiferForest(options: {
     return g;
   };
 
-  interface ChunkEntry {
-    chunk: TreeChunk;
+  interface ChunkSpeciesEntry {
+    trees: TreePlacement[];
+    minY: number;
+    maxY: number;
     total: number;
     geo0: THREE.BufferGeometry;
     geo1: THREE.BufferGeometry;
@@ -1239,21 +1851,30 @@ export function createChunkedConiferForest(options: {
     box: THREE.Box3;
   }
 
-  const entries: ChunkEntry[] = [];
+  const entries: ChunkSpeciesEntry[] = [];
   const dummy = new THREE.Object3D();
   let totalTrees = 0;
 
-  for (const chunk of chunks) {
-    const n = chunk.trees.length;
-    if (n === 0) continue;
-    totalTrees += n;
+  const pushSpeciesBatch = (
+    chunk: TreeChunk,
+    trees: TreePlacement[],
+    base0: THREE.BufferGeometry,
+    base1: THREE.BufferGeometry
+  ) => {
+    const n = trees.length;
+    if (n === 0) return;
 
     const seeds = new Float32Array(n);
-    for (let i = 0; i < n; i++) seeds[i] = chunk.trees[i].seed;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < n; i++) {
+      seeds[i] = trees[i].seed;
+      if (trees[i].y < minY) minY = trees[i].y;
+      if (trees[i].y > maxY) maxY = trees[i].y;
+    }
     const seedAttr = new THREE.InstancedBufferAttribute(seeds, 1);
-
-    const geo0 = makeChunkGeo(lod0BaseGeo, seedAttr);
-    const geo1 = makeChunkGeo(lod1BaseGeo, seedAttr);
+    const geo0 = makeChunkGeo(base0, seedAttr);
+    const geo1 = makeChunkGeo(base1, seedAttr);
 
     const lod0Mesh = new THREE.InstancedMesh(geo0, material, n);
     const lod1Mesh = new THREE.InstancedMesh(geo1, material, n);
@@ -1261,7 +1882,7 @@ export function createChunkedConiferForest(options: {
     lod1Mesh.frustumCulled = false;
 
     for (let i = 0; i < n; i++) {
-      const t = chunk.trees[i];
+      const t = trees[i];
       const hScale = t.scale;
       const wScale = t.widthScale ?? t.scale;
       dummy.position.set(t.x, (t.y - minEleM) * exaggeration, t.z);
@@ -1271,7 +1892,6 @@ export function createChunkedConiferForest(options: {
       lod0Mesh.setMatrixAt(i, dummy.matrix);
     }
     lod0Mesh.instanceMatrix.needsUpdate = true;
-    // Share instance transform buffer between LOD 0 hero mesh and LOD 1 crossed-card mesh
     lod1Mesh.instanceMatrix = lod0Mesh.instanceMatrix;
     lod1Mesh.visible = false;
 
@@ -1281,17 +1901,36 @@ export function createChunkedConiferForest(options: {
     const box = new THREE.Box3(
       new THREE.Vector3(
         chunk.cx - chunk.halfX - 6,
-        (chunk.minY - minEleM) * exaggeration - 2,
+        (minY - minEleM) * exaggeration - 2,
         chunk.cz - chunk.halfZ - 6
       ),
       new THREE.Vector3(
         chunk.cx + chunk.halfX + 6,
-        (chunk.maxY - minEleM) * exaggeration + 34,
+        (maxY - minEleM) * exaggeration + 34,
         chunk.cz + chunk.halfZ + 6
       )
     );
 
-    entries.push({ chunk, total: n, geo0, geo1, lod0Mesh, lod1Mesh, box });
+    entries.push({ trees, minY, maxY, total: n, geo0, geo1, lod0Mesh, lod1Mesh, box });
+  };
+
+  for (const chunk of chunks) {
+    if (chunk.trees.length === 0) continue;
+    totalTrees += chunk.trees.length;
+
+    const spireConifers: TreePlacement[] = [];
+    const broadClusters: TreePlacement[] = [];
+    const deciduous: TreePlacement[] = [];
+    for (let i = 0; i < chunk.trees.length; i++) {
+      const t = chunk.trees[i];
+      if (t.species === 'deciduous') deciduous.push(t);
+      else if (t.seed < 0.45) broadClusters.push(t);
+      else spireConifers.push(t);
+    }
+
+    pushSpeciesBatch(chunk, spireConifers, con0BaseGeo, con1BaseGeo);
+    pushSpeciesBatch(chunk, broadClusters, broad0BaseGeo, broad1BaseGeo);
+    pushSpeciesBatch(chunk, deciduous, dec0BaseGeo, dec1BaseGeo);
   }
 
   const updateLOD = (cameraPos: THREE.Vector3, frustum: THREE.Frustum) => {
@@ -1303,18 +1942,18 @@ export function createChunkedConiferForest(options: {
         continue;
       }
       const d = e.box.distanceToPoint(cameraPos);
-      if (d < 220) {
+      if (d < 145) {
         e.lod0Mesh.visible = true;
         e.lod0Mesh.count = e.total;
         e.lod1Mesh.visible = false;
-      } else if (d < 1100) {
+      } else if (d < 1400) {
         e.lod0Mesh.visible = false;
         e.lod1Mesh.visible = true;
         e.lod1Mesh.count = e.total;
       } else {
         e.lod0Mesh.visible = false;
         e.lod1Mesh.visible = true;
-        e.lod1Mesh.count = Math.max(1, Math.floor(e.total * 0.42));
+        e.lod1Mesh.count = Math.max(1, Math.floor(e.total * 0.72));
       }
     }
   };
@@ -1323,10 +1962,10 @@ export function createChunkedConiferForest(options: {
     for (let i = 0; i < entries.length; i++) {
       const e = entries[i];
       if (shadowFrustum.intersectsBox(e.box)) {
-        e.lod0Mesh.visible = true;
-        e.lod0Mesh.count = e.total;
-        e.lod0Mesh.material = shadowMaterial;
-        e.lod1Mesh.visible = false;
+        e.lod0Mesh.visible = false;
+        e.lod1Mesh.visible = true;
+        e.lod1Mesh.count = e.total;
+        e.lod1Mesh.material = shadowMaterial;
       } else {
         e.lod0Mesh.visible = false;
         e.lod1Mesh.visible = false;
@@ -1337,6 +1976,7 @@ export function createChunkedConiferForest(options: {
   const restoreMainPass = () => {
     for (let i = 0; i < entries.length; i++) {
       entries[i].lod0Mesh.material = material;
+      entries[i].lod1Mesh.material = material;
     }
   };
 
@@ -1344,25 +1984,30 @@ export function createChunkedConiferForest(options: {
     const mat4 = new THREE.Matrix4();
     for (let i = 0; i < entries.length; i++) {
       const e = entries[i];
-      const { trees } = e.chunk;
+      const { trees } = e;
       for (let k = 0; k < trees.length; k++) {
         e.lod0Mesh.getMatrixAt(k, mat4);
         mat4.elements[13] = (trees[k].y - minEleM) * exag;
         e.lod0Mesh.setMatrixAt(k, mat4);
       }
       e.lod0Mesh.instanceMatrix.needsUpdate = true;
-      e.box.min.y = (e.chunk.minY - minEleM) * exag - 2;
-      e.box.max.y = (e.chunk.maxY - minEleM) * exag + 34;
+      e.box.min.y = (e.minY - minEleM) * exag - 2;
+      e.box.max.y = (e.maxY - minEleM) * exag + 34;
     }
   };
 
   const dispose = () => {
     branchTexture?.dispose();
     cardTexture?.dispose();
+    deciduousTexture?.dispose();
     material.dispose();
     shadowMaterial.dispose();
-    lod0BaseGeo.dispose();
-    lod1BaseGeo.dispose();
+    con0BaseGeo.dispose();
+    con1BaseGeo.dispose();
+    broad0BaseGeo.dispose();
+    broad1BaseGeo.dispose();
+    dec0BaseGeo.dispose();
+    dec1BaseGeo.dispose();
     for (let i = 0; i < entries.length; i++) {
       const e = entries[i];
       e.geo0.dispose();
@@ -1387,11 +2032,271 @@ export function createChunkedConiferForest(options: {
 }
 
 export interface AnimatedChairSpec {
+  loopId: number;
+  pairLoopId: number;
+  chairIndex: number;
+  count: number;
   pathPts: THREE.Vector3[];
   cumLen: number[];
   totalLen: number;
   offsetDist: number;
   speedMps: number;
+}
+
+function mergeBoxParts(
+  parts: Array<{ w: number; h: number; d: number; x: number; y: number; z: number }>
+): THREE.BufferGeometry {
+  const pos: number[] = [];
+  const norm: number[] = [];
+  const uvs: number[] = [];
+  const idx: number[] = [];
+
+  for (const p of parts) {
+    const g = new THREE.BoxGeometry(p.w, p.h, p.d);
+    g.translate(p.x, p.y, p.z);
+    const pAttr = g.getAttribute('position');
+    const nAttr = g.getAttribute('normal');
+    const uAttr = g.getAttribute('uv');
+    const gIdx = g.getIndex();
+    const base = pos.length / 3;
+    for (let i = 0; i < pAttr.count; i++) {
+      pos.push(pAttr.getX(i), pAttr.getY(i), pAttr.getZ(i));
+      norm.push(nAttr.getX(i), nAttr.getY(i), nAttr.getZ(i));
+      uvs.push(uAttr.getX(i), uAttr.getY(i));
+    }
+    if (gIdx) {
+      for (let i = 0; i < gIdx.count; i++) {
+        idx.push(base + gIdx.getX(i));
+      }
+    }
+    g.dispose();
+  }
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+  out.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  out.setIndex(idx);
+  return out;
+}
+
+export interface LiftCableSample {
+  loopId: number;
+  cablePos: THREE.Vector3;
+  cableYaw: number;
+  distFromStartM: number;
+  distFromEndM: number;
+  lateralDistM: number;
+  isGondola: boolean;
+  isSurface: boolean;
+}
+
+export interface RiderLiftSync {
+  loopId: number;
+  distFromStartM: number;
+  active: boolean;
+}
+
+interface LiftPolylinePath {
+  loopId: number;
+  pathPts: THREE.Vector3[];
+  cumLen: number[];
+  totalLen: number;
+  isGondola: boolean;
+  isSurface: boolean;
+}
+
+/**
+ * Synthesizes straight aerial chairlift lines from GPX lift rides that are absent
+ * from the resort's cached OSM infrastructure (e.g. removed/upgraded historic lifts).
+ */
+export function synthesizeMissingLiftsFromTracks(
+  grid: DemGrid,
+  existingLifts: ResortLiftWay[],
+  tracks: SkiTrackDataset[]
+): ResortLiftWay[] {
+  const synthesized: ResortLiftWay[] = [];
+  if (!tracks || tracks.length === 0) return synthesized;
+
+  const toXZPolyline = (coords: [number, number][]): Array<[number, number]> =>
+    coords.map(([lat, lon]) => latLonToLocalXZ(grid.origin, lat, lon));
+
+  const coveragePolylines: Array<Array<[number, number]>> = [];
+  for (const lift of existingLifts) {
+    if (lift.coords.length >= 2) {
+      coveragePolylines.push(toXZPolyline(lift.coords));
+    }
+  }
+
+  const isCoveredByExisting = (
+    sx: number,
+    sz: number,
+    ex: number,
+    ez: number,
+    chordM: number
+  ): boolean => {
+    if (coveragePolylines.length === 0 || chordM < 1) return false;
+    const cDirX = (ex - sx) / chordM;
+    const cDirZ = (ez - sz) / chordM;
+    const sampleFracs = [0.2, 0.35, 0.5, 0.65, 0.8];
+
+    for (let pIdx = 0; pIdx < coveragePolylines.length; pIdx++) {
+      const poly = coveragePolylines[pIdx];
+      const dists: number[] = [];
+
+      for (let f = 0; f < sampleFracs.length; f++) {
+        const u = sampleFracs[f];
+        const px = sx + (ex - sx) * u;
+        const pz = sz + (ez - sz) * u;
+        let minSegDist = Infinity;
+
+        for (let i = 0; i < poly.length - 1; i++) {
+          const ax = poly[i][0];
+          const az = poly[i][1];
+          const bx = poly[i + 1][0];
+          const bz = poly[i + 1][1];
+          const dx = bx - ax;
+          const dz = bz - az;
+          const segLen2 = dx * dx + dz * dz;
+          if (segLen2 < 1) continue;
+          const segLen = Math.sqrt(segLen2);
+          const align = Math.abs((dx / segLen) * cDirX + (dz / segLen) * cDirZ);
+          if (align < 0.8) continue;
+
+          const t = Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / segLen2));
+          const dist = Math.hypot(px - (ax + dx * t), pz - (az + dz * t));
+          if (dist < minSegDist) minSegDist = dist;
+        }
+        dists.push(minSegDist);
+      }
+
+      dists.sort((a, b) => a - b);
+      if (dists[2] <= 42) return true;
+    }
+
+    return false;
+  };
+
+  for (const trk of tracks) {
+    const pts = trk.points;
+    if (!pts || pts.length < 8) continue;
+
+    const xz: Array<[number, number]> = new Array(pts.length);
+    for (let i = 0; i < pts.length; i++) {
+      xz[i] = latLonToLocalXZ(grid.origin, pts[i][0], pts[i][1]);
+    }
+
+    const evaluateSubRun = (rawA: number, rawB: number) => {
+      let a = rawA;
+      let b = rawB;
+      while (b - a > 4 && pts[a][3] < 3.5) a++;
+      while (b - a > 4 && pts[b][3] < 3.5) b--;
+      if (b - a < 4) return;
+
+      const [sx, sz] = xz[a];
+      const [ex, ez] = xz[b];
+      const chordM = Math.hypot(ex - sx, ez - sz);
+      if (chordM < 180) return;
+
+      let pathDistM = 0;
+      for (let k = a + 1; k <= b; k++) {
+        pathDistM += Math.hypot(xz[k][0] - xz[k - 1][0], xz[k][1] - xz[k - 1][1]);
+      }
+      const linearity = pathDistM > 1e-3 ? chordM / pathDistM : 0;
+      const eleGainM = pts[b][2] - pts[a][2];
+
+      if (linearity < 0.96) return;
+      if (!(eleGainM >= 30 || (Math.abs(eleGainM) >= 45 && chordM >= 350))) return;
+
+      if (isCoveredByExisting(sx, sz, ex, ez, chordM)) return;
+
+      const steps = Math.max(2, Math.round(chordM / 80));
+      const coords: [number, number][] = [];
+      const lat0 = pts[a][0];
+      const lon0 = pts[a][1];
+      const dLat = pts[b][0] - lat0;
+      const dLon = pts[b][1] - lon0;
+      for (let s = 0; s <= steps; s++) {
+        const u = s / steps;
+        coords.push([lat0 + dLat * u, lon0 + dLon * u]);
+      }
+
+      const newLift: ResortLiftWay = {
+        name: 'Chairlift',
+        type: 'chair_lift',
+        coords
+      };
+      synthesized.push(newLift);
+      coveragePolylines.push(toXZPolyline(coords));
+    };
+
+    const splitIntoStraightSubRuns = (segStart: number, segEnd: number) => {
+      if (segEnd - segStart < 4) return;
+      let subStart = segStart;
+      let sx = xz[subStart][0];
+      let sz = xz[subStart][1];
+      let lastProj = 0;
+      let anchorUX = 0;
+      let anchorUZ = 0;
+      let anchored = false;
+
+      for (let k = segStart + 1; k <= segEnd; k++) {
+        const kx = xz[k][0];
+        const kz = xz[k][1];
+        const dFromStart = Math.hypot(kx - sx, kz - sz);
+
+        if (!anchored && dFromStart >= 90) {
+          anchorUX = (kx - sx) / dFromStart;
+          anchorUZ = (kz - sz) / dFromStart;
+          anchored = true;
+          lastProj = dFromStart;
+          continue;
+        }
+
+        if (anchored) {
+          const perp = Math.abs((kx - sx) * -anchorUZ + (kz - sz) * anchorUX);
+          const proj = (kx - sx) * anchorUX + (kz - sz) * anchorUZ;
+          if (perp > 16 || proj < lastProj - 5) {
+            evaluateSubRun(subStart, k - 1);
+            subStart = k;
+            sx = kx;
+            sz = kz;
+            lastProj = 0;
+            anchored = false;
+          } else {
+            lastProj = proj;
+          }
+        }
+      }
+      evaluateSubRun(subStart, segEnd);
+    };
+
+    let runStart = -1;
+    for (let i = 0; i <= pts.length; i++) {
+      const isBreak =
+        i === pts.length ||
+        pts[i][4] !== 2 ||
+        (runStart !== -1 &&
+          i > runStart &&
+          (pts[i][5] - pts[i - 1][5] > 90 ||
+            Math.abs(pts[i][0] - pts[i - 1][0]) > 0.005 ||
+            Math.abs(pts[i][1] - pts[i - 1][1]) > 0.005));
+
+      if (isBreak) {
+        if (runStart !== -1) {
+          splitIntoStraightSubRuns(runStart, i - 1);
+          runStart = -1;
+        }
+        if (i < pts.length && pts[i][4] === 2) {
+          runStart = i;
+        }
+      } else if (runStart === -1 && pts[i][4] === 2) {
+        runStart = i;
+      }
+    }
+  }
+
+  return synthesized;
 }
 
 export function createChairliftSystem(options: {
@@ -1401,42 +2306,24 @@ export function createChairliftSystem(options: {
   exaggeration: number;
 }): {
   group: THREE.Group;
-  updateAnimation: (elapsedSec: number) => void;
+  updateAnimation: (simTimeSec: number, riderSync?: RiderLiftSync) => void;
+  sampleLiftCable: (
+    x: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+    maxDistM?: number
+  ) => LiftCableSample | null;
 } {
   const { grid, infra, tracks, exaggeration } = options;
   const group = new THREE.Group();
 
-  let lifts: ResortLiftWay[] = infra?.lifts ?? [];
-  if (lifts.length === 0) {
-    // Graceful fallback: synthesize lift lines from long GPX chairlift segments
-    const seenStarts: Array<[number, number]> = [];
-    for (const trk of tracks) {
-      const pts = trk.points || [];
-      let seg: [number, number][] = [];
-      const flushSeg = () => {
-        if (seg.length >= 8) {
-          const s = seg[0];
-          const e = seg[seg.length - 1];
-          const dup = seenStarts.some(
-            (p) => Math.abs(p[0] - s[0]) < 0.0012 && Math.abs(p[1] - s[1]) < 0.0012
-          );
-          if (!dup) {
-            seenStarts.push(s);
-            lifts.push({ name: 'Chairlift', type: 'chair_lift', coords: [s, e] });
-          }
-        }
-        seg = [];
-      };
-      for (const pt of pts) {
-        if (pt[4] === 2) seg.push([pt[0], pt[1]]);
-        else flushSeg();
-      }
-      flushSeg();
-    }
-  }
+  const baseLifts: ResortLiftWay[] = infra?.lifts ? [...infra.lifts] : [];
+  const synthesizedLifts = synthesizeMissingLiftsFromTracks(grid, baseLifts, tracks);
+  const lifts: ResortLiftWay[] = [...baseLifts, ...synthesizedLifts];
 
   if (lifts.length === 0) {
-    return { group, updateAnimation: () => {} };
+    return { group, updateAnimation: () => {}, sampleLiftCable: () => null };
   }
 
   const steelMat = new THREE.MeshStandardMaterial({
@@ -1448,13 +2335,57 @@ export function createChairliftSystem(options: {
   const chairMat = new THREE.MeshStandardMaterial({
     color: 0x1e293b,
     roughness: 0.5,
-    metalness: 0.3
+    metalness: 0.35
+  });
+  const gondolaMat = new THREE.MeshStandardMaterial({
+    color: 0x0f172a,
+    roughness: 0.28,
+    metalness: 0.55
+  });
+  const terminalRoofMat = new THREE.MeshStandardMaterial({
+    color: 0x1e3a5f,
+    roughness: 0.48,
+    metalness: 0.35
+  });
+  const carpetMat = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    roughness: 0.85
   });
 
   const pylonGeo = new THREE.CylinderGeometry(0.28, 0.46, 1, 6);
   const armGeo = new THREE.BoxGeometry(4.6, 0.28, 0.34);
+  const terminalCanopyGeo = new THREE.BoxGeometry(6.2, 2.0, 8.4);
+  const terminalHousingGeo = new THREE.BoxGeometry(4.4, 2.4, 5.8);
+  const terminalColGeo = new THREE.CylinderGeometry(0.32, 0.44, 1, 6);
 
-  const chairSpecs: AnimatedChairSpec[] = [];
+  const openChairSpecs: AnimatedChairSpec[] = [];
+  const gondolaSpecs: AnimatedChairSpec[] = [];
+  const liftCablePaths: LiftPolylinePath[] = [];
+  let nextLoopId = 1;
+
+  const registerPolylinePath = (
+    pts: THREE.Vector3[],
+    isGondola: boolean,
+    isSurface: boolean,
+    loopId: number
+  ) => {
+    if (pts.length < 2) return;
+    const cumLen: number[] = [0];
+    let total = 0;
+    for (let i = 1; i < pts.length; i++) {
+      total += pts[i - 1].distanceTo(pts[i]);
+      cumLen.push(total);
+    }
+    if (total < 12) return;
+    liftCablePaths.push({
+      loopId,
+      pathPts: pts,
+      cumLen,
+      totalLen: total,
+      isGondola,
+      isSurface
+    });
+  };
 
   for (const lift of lifts) {
     if (lift.coords.length < 2) continue;
@@ -1464,22 +2395,103 @@ export function createChairliftSystem(options: {
       return new THREE.Vector3(x, y, z);
     });
 
-    // Sample pylons every ~85 m along lift line
-    const pylonPts: THREE.Vector3[] = [rawPts[0].clone()];
-    let acc = 0;
+    const liftType = (lift.type || 'chair_lift').toLowerCase();
+    if (liftType === 'magic_carpet') {
+      registerPolylinePath(rawPts, false, true, nextLoopId++);
+      // Surface magic carpet corridor without tall aerial towers
+      for (let i = 1; i < rawPts.length; i++) {
+        const a = rawPts[i - 1];
+        const b = rawPts[i];
+        const segLen = a.distanceTo(b);
+        if (segLen < 2) continue;
+        const deck = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.35, segLen), carpetMat);
+        deck.position.copy(a).add(b).multiplyScalar(0.5);
+        deck.position.y += 0.22;
+        deck.lookAt(b.x, b.y + 0.22, b.z);
+        group.add(deck);
+      }
+      continue;
+    }
+
+    const isGondola =
+      liftType === 'gondola' || liftType === 'cable_car' || liftType === 'mixed_lift';
+    const isSurfaceTow =
+      liftType === 't-bar' || liftType === 'drag_lift' || liftType === 'platter';
+    const towerHeight = isGondola ? 12.0 : isSurfaceTow ? 6.0 : 10.5;
+    if (isSurfaceTow) {
+      registerPolylinePath(rawPts, false, true, nextLoopId++);
+    }
+
+    // Subdivide long spans (> 110 m) so pylons hug terrain undulations smoothly
+    const densePts: THREE.Vector3[] = [rawPts[0].clone()];
     for (let i = 1; i < rawPts.length; i++) {
-      const d = rawPts[i - 1].distanceTo(rawPts[i]);
+      const a = rawPts[i - 1];
+      const b = rawPts[i];
+      const segXZ = Math.hypot(b.x - a.x, b.z - a.z);
+      if (segXZ > 110) {
+        const subCount = Math.ceil(segXZ / 85);
+        for (let s = 1; s < subCount; s++) {
+          const u = s / subCount;
+          const mx = a.x + (b.x - a.x) * u;
+          const mz = a.z + (b.z - a.z) * u;
+          const my = (sampleElevation(grid, mx, mz) - grid.minEleM) * exaggeration;
+          densePts.push(new THREE.Vector3(mx, my, mz));
+        }
+      }
+      densePts.push(b.clone());
+    }
+
+    // Sample pylons roughly every 75-95 m along lift line
+    const pylonPts: THREE.Vector3[] = [densePts[0].clone()];
+    let acc = 0;
+    for (let i = 1; i < densePts.length; i++) {
+      const d = densePts[i - 1].distanceTo(densePts[i]);
       acc += d;
-      if (acc >= 85 || i === rawPts.length - 1) {
-        pylonPts.push(rawPts[i].clone());
+      if (acc >= 75 || i === densePts.length - 1) {
+        pylonPts.push(densePts[i].clone());
         acc = 0;
       }
     }
     if (pylonPts.length < 2) continue;
 
+    // Add drive / return terminal stations at start & end of aerial lifts
+    if (!isSurfaceTow) {
+      for (const endIdx of [0, pylonPts.length - 1]) {
+        const ep = pylonPts[endIdx];
+        const neighbor = endIdx === 0 ? pylonPts[1] : pylonPts[pylonPts.length - 2];
+        const tDir = new THREE.Vector3().subVectors(neighbor, ep);
+        tDir.y = 0;
+        if (tDir.lengthSq() < 1e-4) tDir.set(0, 0, -1);
+        tDir.normalize();
+        const yaw = Math.atan2(-tDir.x, -tDir.z);
+        const termY = ep.y + towerHeight * 0.72;
+
+        const canopy = new THREE.Mesh(terminalCanopyGeo, terminalRoofMat);
+        canopy.position.set(ep.x, termY + 1.4, ep.z);
+        canopy.rotation.y = yaw;
+        group.add(canopy);
+
+        const housing = new THREE.Mesh(terminalHousingGeo, chairMat);
+        housing.position.set(ep.x, termY - 0.3, ep.z);
+        housing.rotation.y = yaw;
+        group.add(housing);
+
+        const colH = Math.max(4, termY - ep.y + 1.6);
+        for (const offsetZ of [-2.4, 2.4]) {
+          const col = new THREE.Mesh(terminalColGeo, steelMat);
+          col.scale.set(1, colH, 1);
+          col.position.set(
+            ep.x + tDir.x * offsetZ,
+            ep.y + colH * 0.5 - 1.2,
+            ep.z + tDir.z * offsetZ
+          );
+          group.add(col);
+        }
+      }
+    }
+
     const cableLeftPts: THREE.Vector3[] = [];
     const cableRightPts: THREE.Vector3[] = [];
-    const towerHeight = 10.5;
 
     for (let i = 0; i < pylonPts.length; i++) {
       const p = pylonPts[i];
@@ -1531,7 +2543,12 @@ export function createChairliftSystem(options: {
     group.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(cableLeftPts), cableMat));
     group.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(cableRightPts), cableMat));
 
-    const registerHaulLoop = (pts: THREE.Vector3[], reverse: boolean) => {
+    const registerHaulLoop = (
+      pts: THREE.Vector3[],
+      reverse: boolean,
+      loopId: number,
+      pairLoopId: number
+    ) => {
       const ordered = reverse ? [...pts].reverse() : pts;
       const cumLen: number[] = [0];
       let total = 0;
@@ -1540,31 +2557,63 @@ export function createChairliftSystem(options: {
         cumLen.push(total);
       }
       if (total < 30) return;
-      const spacingM = 55;
+      if (!isSurfaceTow) {
+        liftCablePaths.push({
+          loopId,
+          pathPts: ordered,
+          cumLen,
+          totalLen: total,
+          isGondola,
+          isSurface: false
+        });
+      }
+      const spacingM = isGondola ? 78 : 55;
+      const speedMps = isGondola ? 5.8 : 4.5;
       const count = Math.max(2, Math.floor(total / spacingM));
+      const targetSpecs = isGondola ? gondolaSpecs : openChairSpecs;
       for (let c = 0; c < count; c++) {
-        chairSpecs.push({
+        targetSpecs.push({
+          loopId,
+          pairLoopId,
+          chairIndex: c,
+          count,
           pathPts: ordered,
           cumLen,
           totalLen: total,
           offsetDist: (c / count) * total,
-          speedMps: 4.5
+          speedMps
         });
       }
     };
 
-    registerHaulLoop(cableLeftPts, false);
-    registerHaulLoop(cableRightPts, true);
+    const fwdLoopId = nextLoopId++;
+    const revLoopId = nextLoopId++;
+    registerHaulLoop(cableLeftPts, false, fwdLoopId, revLoopId);
+    registerHaulLoop(cableRightPts, true, revLoopId, fwdLoopId);
   }
 
   let chairsMesh: THREE.InstancedMesh | null = null;
-  if (chairSpecs.length > 0) {
-    // Simple 3D chair silhouette (hanger + bench)
-    const chairGeo = new THREE.BoxGeometry(1.7, 2.2, 0.65);
-    chairGeo.translate(0, -1.25, 0);
-    chairsMesh = new THREE.InstancedMesh(chairGeo, chairMat, chairSpecs.length);
+  if (openChairSpecs.length > 0) {
+    const chairGeo = mergeBoxParts([
+      { w: 0.12, h: 1.45, d: 0.12, x: 0, y: -0.75, z: 0 }, // hanger stem
+      { w: 1.85, h: 0.14, d: 0.56, x: 0, y: -1.5, z: 0.06 }, // bench seat
+      { w: 1.85, h: 0.56, d: 0.12, x: 0, y: -1.24, z: -0.22 } // backrest
+    ]);
+    chairsMesh = new THREE.InstancedMesh(chairGeo, chairMat, openChairSpecs.length);
     chairsMesh.frustumCulled = false;
     group.add(chairsMesh);
+  }
+
+  let gondolasMesh: THREE.InstancedMesh | null = null;
+  if (gondolaSpecs.length > 0) {
+    const gondolaGeo = mergeBoxParts([
+      { w: 0.14, h: 0.85, d: 0.14, x: 0, y: -0.44, z: 0 }, // hanger grip arm
+      { w: 2.05, h: 0.22, d: 1.72, x: 0, y: -0.86, z: 0 }, // metallic roof cap
+      { w: 1.9, h: 2.05, d: 1.55, x: 0, y: -1.92, z: 0 } // tinted cabin body
+    ]);
+    gondolasMesh = new THREE.InstancedMesh(gondolaGeo, gondolaMat, gondolaSpecs.length);
+    gondolasMesh.frustumCulled = false;
+    group.add(gondolasMesh);
   }
 
   const dummy = new THREE.Object3D();
@@ -1585,23 +2634,116 @@ export function createChairliftSystem(options: {
     out.lerpVectors(spec.pathPts[lo], spec.pathPts[hi], frac);
   };
 
-  const updateAnimation = (elapsedSec: number) => {
-    if (!chairsMesh) return;
-    for (let i = 0; i < chairSpecs.length; i++) {
-      const spec = chairSpecs[i];
-      const d = spec.offsetDist + elapsedSec * spec.speedMps;
+  const loopPhaseOffsetM = new Map<number, number>();
+
+  const animateGroup = (
+    mesh: THREE.InstancedMesh | null,
+    specs: AnimatedChairSpec[],
+    simTimeSec: number,
+    riderSync?: RiderLiftSync
+  ) => {
+    if (!mesh) return;
+    for (let i = 0; i < specs.length; i++) {
+      const spec = specs[i];
+      let d: number;
+
+      if (riderSync?.active && spec.loopId === riderSync.loopId) {
+        loopPhaseOffsetM.set(spec.loopId, riderSync.distFromStartM - simTimeSec * spec.speedMps);
+        if (spec.chairIndex === 0) {
+          dummy.scale.set(0, 0, 0);
+          dummy.position.set(0, -9999, 0);
+          dummy.updateMatrix();
+          mesh.setMatrixAt(i, dummy.matrix);
+          continue;
+        }
+        d = riderSync.distFromStartM + spec.offsetDist;
+      } else if (riderSync?.active && spec.pairLoopId === riderSync.loopId) {
+        const dBasePair = riderSync.distFromStartM + 0.5 * (spec.totalLen / spec.count);
+        loopPhaseOffsetM.set(spec.loopId, dBasePair - simTimeSec * spec.speedMps);
+        d = dBasePair + spec.offsetDist;
+      } else {
+        const phaseOff = loopPhaseOffsetM.get(spec.loopId) ?? 0;
+        d = spec.offsetDist + simTimeSec * spec.speedMps + phaseOff;
+      }
+
       samplePath(spec, d, pos);
       samplePath(spec, d + 2.0, nextPos);
+      dummy.scale.set(1, 1, 1);
       dummy.position.copy(pos);
       dummy.rotation.set(0, Math.atan2(nextPos.x - pos.x, nextPos.z - pos.z), 0);
       dummy.updateMatrix();
-      chairsMesh.setMatrixAt(i, dummy.matrix);
+      mesh.setMatrixAt(i, dummy.matrix);
     }
-    chairsMesh.instanceMatrix.needsUpdate = true;
+    mesh.instanceMatrix.needsUpdate = true;
+  };
+
+  const updateAnimation = (simTimeSec: number, riderSync?: RiderLiftSync) => {
+    animateGroup(chairsMesh, openChairSpecs, simTimeSec, riderSync);
+    animateGroup(gondolasMesh, gondolaSpecs, simTimeSec, riderSync);
+  };
+
+  const sampleLiftCable = (
+    x: number,
+    z: number,
+    dirX: number,
+    dirZ: number,
+    maxDistM = 35
+  ): LiftCableSample | null => {
+    if (liftCablePaths.length === 0) return null;
+    const dLen = Math.hypot(dirX, dirZ) || 1;
+    const ndx = dirX / dLen;
+    const ndz = dirZ / dLen;
+
+    let bestScore = Infinity;
+    let bestResult: LiftCableSample | null = null;
+
+    for (let pIdx = 0; pIdx < liftCablePaths.length; pIdx++) {
+      const lp = liftCablePaths[pIdx];
+      const pts = lp.pathPts;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const segXZ2 = dx * dx + dz * dz;
+        if (segXZ2 < 1e-6) continue;
+        const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / segXZ2));
+        const px = a.x + dx * t;
+        const pz = a.z + dz * t;
+        const lateralDistM = Math.hypot(x - px, z - pz);
+        if (lateralDistM > maxDistM) continue;
+
+        const segXZ = Math.sqrt(segXZ2);
+        const sDirX = dx / segXZ;
+        const sDirZ = dz / segXZ;
+        const dot = sDirX * ndx + sDirZ * ndz;
+        const score = lateralDistM + (dot < 0 ? 12 : 0);
+
+        if (score < bestScore) {
+          bestScore = score;
+          const cablePos = new THREE.Vector3().lerpVectors(a, b, t);
+          const seg3DLen = a.distanceTo(b);
+          const distFromStartM = lp.cumLen[i] + t * seg3DLen;
+          const distFromEndM = Math.max(0, lp.totalLen - distFromStartM);
+          bestResult = {
+            loopId: lp.loopId,
+            cablePos,
+            cableYaw: Math.atan2(-sDirX, -sDirZ),
+            distFromStartM,
+            distFromEndM,
+            lateralDistM,
+            isGondola: lp.isGondola,
+            isSurface: lp.isSurface
+          };
+        }
+      }
+    }
+
+    return bestResult;
   };
 
   updateAnimation(0);
-  return { group, updateAnimation };
+  return { group, updateAnimation, sampleLiftCable };
 }
 
 export function createBuildingsMesh(options: {
@@ -1613,13 +2755,18 @@ export function createBuildingsMesh(options: {
   const group = new THREE.Group();
   if (!infra || infra.buildings.length === 0) return group;
 
-  const wallMat = new THREE.MeshStandardMaterial({
-    color: 0x64748b,
+  const timberWallMat = new THREE.MeshStandardMaterial({
+    color: 0x5b4636,
     roughness: 0.85,
-    metalness: 0.08
+    metalness: 0.06
+  });
+  const slateWallMat = new THREE.MeshStandardMaterial({
+    color: 0x4b5563,
+    roughness: 0.82,
+    metalness: 0.10
   });
   const roofMat = new THREE.MeshStandardMaterial({
-    color: 0xe2e8f0,
+    color: 0xe8eff7,
     roughness: 0.72,
     metalness: 0.05
   });
@@ -1639,25 +2786,88 @@ export function createBuildingsMesh(options: {
       if (z < minZ) minZ = z;
       if (z > maxZ) maxZ = z;
     }
-    const cx = sumX / ptsXZ.length;
-    const cz = sumZ / ptsXZ.length;
+
+    if (ptsXZ.length > 3) {
+      const first = ptsXZ[0];
+      const last = ptsXZ[ptsXZ.length - 1];
+      if (Math.hypot(last[0] - first[0], last[1] - first[1]) < 0.05) {
+        ptsXZ.pop();
+      }
+    }
+    if (ptsXZ.length < 3) continue;
+
+    const cx = sumX / b.coords.length;
+    const cz = sumZ / b.coords.length;
     if (cx < grid.minX || cx > grid.maxX || cz < grid.minZ || cz > grid.maxZ) continue;
 
     const baseY = (sampleElevation(grid, cx, cz) - grid.minEleM) * exaggeration;
-    const w = Math.max(4, Math.min(85, maxX - minX));
-    const d = Math.max(4, Math.min(85, maxZ - minZ));
     const h = b.heightM;
 
-    const wall = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallMat);
-    wall.position.set(cx, baseY + h * 0.5 - 0.5, cz);
+    let area2 = 0;
+    for (let i = 0; i < ptsXZ.length; i++) {
+      const j = (i + 1) % ptsXZ.length;
+      area2 += ptsXZ[i][0] * ptsXZ[j][1] - ptsXZ[j][0] * ptsXZ[i][1];
+    }
+    const approxArea = Math.abs(area2) * 0.5;
+    const wallMat = approxArea > 350 ? timberWallMat : slateWallMat;
+
+    if (approxArea >= 12) {
+      try {
+        const shape = new THREE.Shape();
+        shape.moveTo(ptsXZ[0][0] - cx, -(ptsXZ[0][1] - cz));
+        for (let i = 1; i < ptsXZ.length; i++) {
+          shape.lineTo(ptsXZ[i][0] - cx, -(ptsXZ[i][1] - cz));
+        }
+        shape.closePath();
+
+        // Extrude along +Z then rotateX(-PI/2) so (sx, sy, sz) maps to world (sx, sz, -sy)
+        const wallGeo = new THREE.ExtrudeGeometry(shape, {
+          depth: h + 3.5,
+          bevelEnabled: false,
+          curveSegments: 1
+        });
+        wallGeo.rotateX(-Math.PI / 2);
+        const wallMesh = new THREE.Mesh(wallGeo, wallMat);
+        wallMesh.position.set(cx, baseY - 3.5, cz);
+        group.add(wallMesh);
+
+        const roofGeo = new THREE.ExtrudeGeometry(shape, {
+          depth: 0.65,
+          bevelEnabled: true,
+          bevelSize: 0.35,
+          bevelThickness: 0.25,
+          bevelSegments: 1,
+          curveSegments: 1
+        });
+        roofGeo.rotateX(-Math.PI / 2);
+        const roofMesh = new THREE.Mesh(roofGeo, roofMat);
+        roofMesh.position.set(cx, baseY + h, cz);
+        group.add(roofMesh);
+        continue;
+      } catch {
+        // Fallback below if malformed OSM polygon fails triangulation
+      }
+    }
+
+    const w = Math.max(4, Math.min(85, maxX - minX));
+    const d = Math.max(4, Math.min(85, maxZ - minZ));
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(w, h + 3.5, d), wallMat);
+    wall.position.set(cx, baseY + h * 0.5 - 1.75, cz);
     group.add(wall);
 
-    const roof = new THREE.Mesh(new THREE.BoxGeometry(w + 1.2, 1.4, d + 1.2), roofMat);
-    roof.position.set(cx, baseY + h + 0.1, cz);
+    const roof = new THREE.Mesh(new THREE.BoxGeometry(w + 1.0, 1.1, d + 1.0), roofMat);
+    roof.position.set(cx, baseY + h + 0.35, cz);
     group.add(roof);
   }
 
   return group;
+}
+
+export type AlpineRibbonMode = 'full' | 'fade' | 'off';
+
+export interface AlpineTrackRibbons {
+  group: THREE.Group;
+  setOpacityScale: (scale: number) => void;
 }
 
 export function createTrackRibbons(options: {
@@ -1668,7 +2878,7 @@ export function createTrackRibbons(options: {
   colorMode: ColorMode;
   hideChairlifts: boolean;
   exaggeration: number;
-}): THREE.Group {
+}): AlpineTrackRibbons {
   const {
     grid,
     tracks,
@@ -1679,7 +2889,9 @@ export function createTrackRibbons(options: {
     exaggeration
   } = options;
   const group = new THREE.Group();
-  if (tracks.length === 0) return group;
+  if (tracks.length === 0) {
+    return { group, setOpacityScale: () => {} };
+  }
 
   let globalMinEle = 99999;
   let globalMaxEle = 0;
@@ -1806,16 +3018,22 @@ export function createTrackRibbons(options: {
     }
   });
 
+  let shMat: THREE.ShaderMaterial | null = null;
+  let rMat: THREE.ShaderMaterial | null = null;
+
   if (ribbonPos.length > 0) {
     const shGeo = new THREE.BufferGeometry();
     shGeo.setAttribute('position', new THREE.Float32BufferAttribute(shadowPos, 3));
     shGeo.setAttribute('aAlpha', new THREE.Float32BufferAttribute(shadowAlpha, 1));
     shGeo.setIndex(shadowIdx);
-    const shMat = new THREE.ShaderMaterial({
+    shMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       transparent: true,
       depthWrite: false,
       side: THREE.DoubleSide,
+      uniforms: {
+        uOpacityScale: { value: 1.0 }
+      },
       vertexShader: `
         in float aAlpha;
         out float vAlpha;
@@ -1826,9 +3044,10 @@ export function createTrackRibbons(options: {
       `,
       fragmentShader: `
         in float vAlpha;
+        uniform float uOpacityScale;
         out vec4 outColor;
         void main() {
-          outColor = vec4(0.06, 0.12, 0.22, vAlpha);
+          outColor = vec4(0.06, 0.12, 0.22, vAlpha * uOpacityScale);
         }
       `
     });
@@ -1841,12 +3060,15 @@ export function createTrackRibbons(options: {
     rGeo.setAttribute('color', new THREE.Float32BufferAttribute(ribbonCol, 3));
     rGeo.setAttribute('aAlpha', new THREE.Float32BufferAttribute(ribbonAlpha, 1));
     rGeo.setIndex(ribbonIdx);
-    const rMat = new THREE.ShaderMaterial({
+    rMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       transparent: true,
       depthWrite: false,
       side: THREE.DoubleSide,
       vertexColors: true,
+      uniforms: {
+        uOpacityScale: { value: 1.0 }
+      },
       vertexShader: `
         in float aAlpha;
         out vec3 vCol;
@@ -1860,9 +3082,10 @@ export function createTrackRibbons(options: {
       fragmentShader: `
         in vec3 vCol;
         in float vAlpha;
+        uniform float uOpacityScale;
         out vec4 outColor;
         void main() {
-          outColor = vec4(vCol * 1.15, vAlpha);
+          outColor = vec4(vCol * 1.15, vAlpha * uOpacityScale);
         }
       `
     });
@@ -1871,14 +3094,83 @@ export function createTrackRibbons(options: {
     group.add(rMesh);
   }
 
-  return group;
+  const setOpacityScale = (scale: number) => {
+    const s = Math.max(0, Math.min(1, scale));
+    if (s <= 0.005) {
+      group.visible = false;
+      return;
+    }
+    group.visible = true;
+    if (shMat) shMat.uniforms.uOpacityScale.value = s;
+    if (rMat) rMat.uniforms.uOpacityScale.value = s;
+  };
+
+  return { group, setOpacityScale };
 }
 
 export type AlpineRiderType = 'snowboarder' | 'skier';
 
+/**
+ * Dedicated chairlift carrier attached to the Chase rider rig while riding an aerial lift.
+ * Forward travel direction matches `riderGroup` (-Z), with top cable clamp at y = 2.18 m.
+ */
+export function createRiderChairMesh(): THREE.Group {
+  const group = new THREE.Group();
+
+  const frameMat = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    roughness: 0.45,
+    metalness: 0.45
+  });
+  const cushionMat = new THREE.MeshStandardMaterial({
+    color: 0x0f172a,
+    roughness: 0.78,
+    metalness: 0.1
+  });
+  const barMat = new THREE.MeshStandardMaterial({
+    color: 0x334155,
+    roughness: 0.35,
+    metalness: 0.65
+  });
+
+  const seat = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.14, 0.56), cushionMat);
+  seat.position.set(0, 0.68, 0.02);
+  group.add(seat);
+
+  const backrest = new THREE.Mesh(new THREE.BoxGeometry(1.85, 0.56, 0.12), cushionMat);
+  backrest.position.set(0, 0.94, 0.26);
+  group.add(backrest);
+
+  const hangerStem = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.5, 0.12), frameMat);
+  hangerStem.position.set(0, 1.43, 0.0);
+  group.add(hangerStem);
+
+  const cableClamp = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.16, 0.34), barMat);
+  cableClamp.position.set(0, 2.18, 0);
+  group.add(cableClamp);
+
+  const safetyBar = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.05, 0.05), barMat);
+  safetyBar.position.set(0, 1.06, -0.24);
+  group.add(safetyBar);
+
+  for (const sx of [-0.86, 0.86]) {
+    const sideArm = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.34, 0.05), barMat);
+    sideArm.position.set(sx, 0.89, -0.24);
+    group.add(sideArm);
+  }
+
+  return group;
+}
+
 export interface AnimatedSnowboarder {
   group: THREE.Group;
-  updatePose: (lean: number, speedMps: number, elapsedSec: number, isLift: boolean) => void;
+  updatePose: (
+    lean: number,
+    speedMps: number,
+    elapsedSec: number,
+    isLift: boolean,
+    slopeRad?: number
+  ) => void;
 }
 
 export function createChaseSnowboarderMesh(): AnimatedSnowboarder {
@@ -2042,17 +3334,60 @@ export function createChaseSnowboarderMesh(): AnimatedSnowboarder {
   goggles.position.set(0, -0.01, -0.015);
   headGroup.add(goggles);
 
-  const updatePose = (lean: number, speedMps: number, elapsedSec: number, isLift: boolean) => {
-    const active = !isLift && speedMps > 1.5;
+  const updatePose = (
+    lean: number,
+    speedMps: number,
+    elapsedSec: number,
+    isLift: boolean,
+    slopeRad = 0
+  ) => {
+    if (isLift) {
+      // Relaxed seated chairlift riding stance facing forward (-Z)
+      hipsGroup.position.set(0.02, 0.78, 0.05);
+      frontThigh.position.set(-0.11, -0.06, -0.16);
+      backThigh.position.set(0.11, -0.06, -0.16);
+      frontThigh.rotation.set(-1.25, 0, 0);
+      backThigh.rotation.set(-1.25, 0, 0);
+
+      frontShin.position.set(-0.11, -0.34, -0.32);
+      backShin.position.set(0.11, -0.34, -0.32);
+      frontShin.rotation.set(0.08, 0, 0);
+      backShin.rotation.set(0.08, 0, 0);
+
+      boardGroup.position.set(0, -0.04, -0.26);
+      boardGroup.rotation.set(0.18, 0.32, 0);
+
+      upperBody.rotation.set(0, 0, 0);
+      frontArm.rotation.set(-0.55, 0, 0.22);
+      backArm.rotation.set(-0.55, 0, -0.22);
+      headGroup.rotation.y = 0;
+      return;
+    }
+
+    const active = speedMps > 1.5;
     const bounce = active ? Math.sin(elapsedSec * 5.2) * 0.035 : 0;
-    const crouch = active ? 0.05 + Math.min(0.08, Math.abs(lean) * 0.25) : 0;
-    hipsGroup.position.y = 0.8 - crouch + bounce;
+    const crouch = active
+      ? 0.05 + Math.min(0.11, Math.abs(lean) * 0.30 + Math.abs(slopeRad) * 0.14)
+      : 0;
+    hipsGroup.position.set(0.02, 0.8 - crouch + bounce, 0);
+
+    // Restore standing/carving snowboard and limb offsets before applying carve angles
+    boardGroup.position.set(0, 0, 0);
+    boardGroup.rotation.set(0, 0, active ? -lean * 0.95 : 0);
+    frontShin.position.set(0.02, -0.46, -0.25);
+    backShin.position.set(0.02, -0.46, 0.25);
+    frontShin.rotation.set(0.22 + crouch * 1.1, 0, 0.06);
+    backShin.rotation.set(-0.22 - crouch * 1.1, 0, 0.06);
+
+    frontThigh.position.set(0.03, -0.18, -0.17);
+    backThigh.position.set(0.03, -0.18, 0.17);
+    frontThigh.rotation.set(-0.24 - crouch * 1.3, 0, -0.05);
+    backThigh.rotation.set(0.24 + crouch * 1.3, 0, -0.05);
 
     // Counter-rotate & balance torso into heel/toe carves
-    upperBody.rotation.y = -0.88 + lean * 0.55;
-    upperBody.rotation.z = -lean * 0.45;
-    frontArm.rotation.z = 0.82 + lean * 0.65 + bounce * 1.4;
-    backArm.rotation.z = -0.86 + lean * 0.65 - bounce * 1.4;
+    upperBody.rotation.set(0, -0.88 + lean * 0.55, -lean * 0.45);
+    frontArm.rotation.set(-0.32, 0, 0.82 + lean * 0.65 + bounce * 1.4);
+    backArm.rotation.set(0.26, 0, -0.86 + lean * 0.65 - bounce * 1.4);
     headGroup.rotation.y = lean * 0.3;
   };
 
@@ -2065,7 +3400,15 @@ export function createCarvedTrailSystem(maxPoints = 115): {
 } {
   const positions = new Float32Array(maxPoints * 2 * 3);
   const alphas = new Float32Array(maxPoints * 2);
+  const uvs = new Float32Array(maxPoints * 2 * 2);
   const indices: number[] = [];
+  for (let i = 0; i < maxPoints; i++) {
+    const frac = i / Math.max(1, maxPoints - 1);
+    uvs[i * 4 + 0] = 0.0;
+    uvs[i * 4 + 1] = frac;
+    uvs[i * 4 + 2] = 1.0;
+    uvs[i * 4 + 3] = frac;
+  }
   for (let i = 0; i < maxPoints - 1; i++) {
     const a = i * 2;
     indices.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
@@ -2074,6 +3417,7 @@ export function createCarvedTrailSystem(maxPoints = 115): {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geo.setAttribute('aAlpha', new THREE.BufferAttribute(alphas, 1));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
   geo.setIndex(indices);
   geo.setDrawRange(0, 0);
 
@@ -2085,16 +3429,25 @@ export function createCarvedTrailSystem(maxPoints = 115): {
     vertexShader: `
       in float aAlpha;
       out float vAlpha;
+      out float vCrossU;
       void main() {
         vAlpha = aAlpha;
+        vCrossU = uv.x;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }
     `,
     fragmentShader: `
       in float vAlpha;
+      in float vCrossU;
       out vec4 outColor;
       void main() {
-        outColor = vec4(0.18, 0.34, 0.54, vAlpha);
+        float distC = abs(vCrossU - 0.5) * 2.0; // 0 = trench center, 1 = outer edge
+        float groove = 1.0 - smoothstep(0.18, 0.58, distC);
+        float lip = smoothstep(0.45, 0.72, distC) * (1.0 - smoothstep(0.76, 0.98, distC));
+        vec3 col = mix(vec3(0.20, 0.36, 0.56), vec3(0.96, 0.98, 1.0), lip);
+        float edgeFeather = 1.0 - smoothstep(0.74, 1.0, distC);
+        float a = vAlpha * max(groove * 0.92, lip * 0.65) * edgeFeather;
+        outColor = vec4(col, a);
       }
     `
   });
@@ -2103,7 +3456,7 @@ export function createCarvedTrailSystem(maxPoints = 115): {
   mesh.frustumCulled = false;
 
   const history: THREE.Vector3[] = [];
-  const halfW = 0.19;
+  const halfW = 0.24;
 
   const rebuildBuffers = () => {
     if (history.length < 2) {
@@ -2446,14 +3799,15 @@ export function createSnowFlurriesSystem(count = 420): {
   return { points, update };
 }
 
-export function createSprayParticlesSystem(count = 80): {
+export function createSprayParticlesSystem(count = 150): {
   points: THREE.Points;
   update: (
     skierPos: THREE.Vector3 | null,
     forwardXZ: THREE.Vector2,
     lateralLean: number,
     dtSec: number,
-    active: boolean
+    active: boolean,
+    speedMps?: number
   ) => void;
 } {
   const positions = new Float32Array(count * 3);
@@ -2473,10 +3827,10 @@ export function createSprayParticlesSystem(count = 80): {
   const spriteTex = createSoftCircleTexture();
   const mat = new THREE.PointsMaterial({
     color: 0xf8fafc,
-    size: 0.6,
+    size: 0.65,
     map: spriteTex ?? undefined,
     transparent: true,
-    opacity: 0.7,
+    opacity: 0.72,
     depthWrite: false
   });
 
@@ -2488,29 +3842,34 @@ export function createSprayParticlesSystem(count = 80): {
     forwardXZ: THREE.Vector2,
     lateralLean: number,
     dtSec: number,
-    active: boolean
+    active: boolean,
+    speedMps = 8
   ) => {
-    points.visible = active && skierPos !== null;
+    points.visible = active && skierPos !== null && speedMps > 2.0;
     if (!points.visible || !skierPos) return;
     const attr = geo.getAttribute('position') as THREE.BufferAttribute;
     const arr = attr.array as Float32Array;
     const perpX = -forwardXZ.y;
     const perpZ = forwardXZ.x;
     const side = Math.sign(lateralLean) || 1;
-    const intensity = Math.min(1, Math.abs(lateralLean) * 3.5);
+    const speedFactor = Math.max(0, Math.min(1, (speedMps - 2.5) / 14));
+    const carveFactor = Math.max(0, Math.min(1, Math.abs(lateralLean) * 4.2));
+    const intensity = Math.max(0.18, speedFactor * 0.45 + carveFactor * 0.85);
 
     for (let i = 0; i < count; i++) {
       const sp = state[i];
       sp.life += dtSec;
       if (sp.life >= sp.maxLife) {
         sp.life = 0;
-        sp.x = skierPos.x - forwardXZ.x * 0.7 + (Math.random() - 0.5) * 0.35;
-        sp.y = skierPos.y + 0.16;
-        sp.z = skierPos.z - forwardXZ.y * 0.7 + (Math.random() - 0.5) * 0.35;
-        const spread = side * (1.2 + Math.random() * 2.2) * intensity + (Math.random() - 0.5) * 0.8;
-        sp.vx = perpX * spread - forwardXZ.x * (1.5 + Math.random() * 2.0);
-        sp.vy = 1.4 + Math.random() * 2.0 * intensity;
-        sp.vz = perpZ * spread - forwardXZ.y * (1.5 + Math.random() * 2.0);
+        sp.x = skierPos.x - forwardXZ.x * 0.7 + (Math.random() - 0.5) * 0.38;
+        sp.y = skierPos.y + 0.14;
+        sp.z = skierPos.z - forwardXZ.y * 0.7 + (Math.random() - 0.5) * 0.38;
+        const spread =
+          side * (1.2 + Math.random() * 2.8) * carveFactor + (Math.random() - 0.5) * (0.7 + speedFactor * 0.7);
+        const wake = 1.4 + Math.random() * (1.8 + 2.4 * speedFactor);
+        sp.vx = perpX * spread - forwardXZ.x * wake;
+        sp.vy = 1.0 + Math.random() * (1.2 + 2.2 * intensity);
+        sp.vz = perpZ * spread - forwardXZ.y * wake;
       } else {
         sp.x += sp.vx * dtSec;
         sp.y += sp.vy * dtSec;
@@ -2525,6 +3884,153 @@ export function createSprayParticlesSystem(count = 80): {
   };
 
   return { points, update };
+}
+
+export interface AlpineCallout {
+  id: string;
+  kind: 'peak' | 'lift' | 'trail';
+  label: string;
+  sublabel?: string;
+  difficulty?: SkiRunDifficulty | null;
+  x: number;
+  eleM: number;
+  z: number;
+  priority: number;
+}
+
+export function buildAlpineCallouts(options: {
+  resortName: string;
+  grid: DemGrid;
+  pistes: ResortPisteWay[];
+  infra: ResortInfraData | null;
+  tracks: SkiTrackDataset[];
+  units: UnitSystem;
+}): AlpineCallout[] {
+  const { resortName, grid, pistes, infra, tracks, units } = options;
+  const callouts: AlpineCallout[] = [];
+
+  // 1. Summit Peak callout (highest point across pistes/tracks, or core DEM fallback)
+  let peakEleM = -Infinity;
+  let peakX = 0;
+  let peakZ = 0;
+  for (const trk of tracks) {
+    for (const pt of trk.points || []) {
+      const [x, z] = latLonToLocalXZ(grid.origin, pt[0], pt[1]);
+      const e = sampleElevation(grid, x, z);
+      if (e > peakEleM) {
+        peakEleM = e;
+        peakX = x;
+        peakZ = z;
+      }
+    }
+  }
+  for (const p of pistes) {
+    for (const [lat, lon] of p.coords) {
+      const [x, z] = latLonToLocalXZ(grid.origin, lat, lon);
+      const e = sampleElevation(grid, x, z);
+      if (e > peakEleM) {
+        peakEleM = e;
+        peakX = x;
+        peakZ = z;
+      }
+    }
+  }
+  if (!Number.isFinite(peakEleM)) {
+    const coreMinX = grid.minX + grid.widthM * 0.2;
+    const coreMaxX = grid.maxX - grid.widthM * 0.2;
+    const coreMinZ = grid.minZ + grid.depthM * 0.2;
+    const coreMaxZ = grid.maxZ - grid.depthM * 0.2;
+    for (let z = coreMinZ; z <= coreMaxZ; z += Math.max(40, grid.depthM / 25)) {
+      for (let x = coreMinX; x <= coreMaxX; x += Math.max(40, grid.widthM / 25)) {
+        const e = sampleElevation(grid, x, z);
+        if (e > peakEleM) {
+          peakEleM = e;
+          peakX = x;
+          peakZ = z;
+        }
+      }
+    }
+  }
+  if (Number.isFinite(peakEleM)) {
+    callouts.push({
+      id: 'peak-summit',
+      kind: 'peak',
+      label: `${resortName} Summit`,
+      sublabel: formatAltitude(peakEleM, units),
+      x: peakX,
+      eleM: peakEleM,
+      z: peakZ,
+      priority: 3
+    });
+  }
+
+  // 2. Named Lifts (up to 12, skipping unnamed and surface carpets)
+  const seenLiftNames = new Set<string>();
+  const liftPositions: Array<[number, number]> = [];
+  for (const lift of infra?.lifts ?? []) {
+    if (callouts.filter((c) => c.kind === 'lift').length >= 12) break;
+    const name = (lift.name || '').trim();
+    const type = (lift.type || '').toLowerCase();
+    if (!name || type === 'magic_carpet' || lift.coords.length < 2) continue;
+    const norm = name.toLowerCase();
+    if (seenLiftNames.has(norm)) continue;
+
+    const first = lift.coords[0];
+    const last = lift.coords[lift.coords.length - 1];
+    const [fx, fz] = latLonToLocalXZ(grid.origin, first[0], first[1]);
+    const [lx, lz] = latLonToLocalXZ(grid.origin, last[0], last[1]);
+    const fe = sampleElevation(grid, fx, fz);
+    const le = sampleElevation(grid, lx, lz);
+    const useLast = le >= fe;
+    const ax = useLast ? lx : fx;
+    const az = useLast ? lz : fz;
+    const ae = useLast ? le : fe;
+
+    if (liftPositions.some(([px, pz]) => Math.hypot(px - ax, pz - az) < 120)) continue;
+    seenLiftNames.add(norm);
+    liftPositions.push([ax, az]);
+    callouts.push({
+      id: `lift-${norm}`,
+      kind: 'lift',
+      label: name,
+      x: ax,
+      eleM: ae,
+      z: az,
+      priority: 2
+    });
+  }
+
+  // 3. Major Named Trails (up to 18, deduplicated & spaced >= 170 m apart)
+  const seenTrailNames = new Set<string>();
+  const trailPositions: Array<[number, number]> = [];
+  for (const p of pistes) {
+    if (trailPositions.length >= 18) break;
+    if (p.isArea || p.coords.length < 3 || !p.name) continue;
+    const name = p.name.trim();
+    const norm = name.toLowerCase();
+    if (seenTrailNames.has(norm)) continue;
+
+    const midPt = p.coords[Math.floor(p.coords.length * 0.35)];
+    const [tx, tz] = latLonToLocalXZ(grid.origin, midPt[0], midPt[1]);
+    if (tx < grid.minX + 80 || tx > grid.maxX - 80 || tz < grid.minZ + 80 || tz > grid.maxZ - 80) {
+      continue;
+    }
+    if (trailPositions.some(([px, pz]) => Math.hypot(px - tx, pz - tz) < 170)) continue;
+    seenTrailNames.add(norm);
+    trailPositions.push([tx, tz]);
+    callouts.push({
+      id: `trail-${norm}`,
+      kind: 'trail',
+      label: name,
+      difficulty: p.difficulty,
+      x: tx,
+      eleM: sampleElevation(grid, tx, tz),
+      z: tz,
+      priority: 1
+    });
+  }
+
+  return callouts;
 }
 
 export function disposeObject3D(root: THREE.Object3D) {

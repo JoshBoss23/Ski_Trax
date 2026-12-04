@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   ColorMode,
+  FogLevel,
   MapLayerId,
   MapViewMode,
   UnitSystem
@@ -8,6 +9,7 @@ import {
 import { SESSION_PALETTE } from '../utils/resorts';
 import { PovCameraMode } from '../utils/povReplay';
 import { AlpineLightingPresetId } from '../utils/alpineSceneBuilder';
+import { ALPINE_FOREST_DENSITY_PRESETS, AlpineForestDensity } from '../utils/alpineTerrain';
 
 interface MapOverlayControlsProps {
   mapViewMode: MapViewMode;
@@ -32,6 +34,12 @@ interface MapOverlayControlsProps {
   onChangeAlpineLighting?: (preset: AlpineLightingPresetId) => void;
   showFlurries?: boolean;
   onToggleFlurries?: () => void;
+  showLabels?: boolean;
+  onToggleLabels?: () => void;
+  forestDensity?: AlpineForestDensity;
+  onCycleForestDensity?: () => void;
+  fogLevel?: FogLevel;
+  onChangeFogLevel?: (level: FogLevel) => void;
 }
 
 export const MapOverlayControls: React.FC<MapOverlayControlsProps> = ({
@@ -56,7 +64,13 @@ export const MapOverlayControls: React.FC<MapOverlayControlsProps> = ({
   alpineLighting = 'tactical',
   onChangeAlpineLighting,
   showFlurries = true,
-  onToggleFlurries
+  onToggleFlurries,
+  showLabels = true,
+  onToggleLabels,
+  forestDensity = 'dense',
+  onCycleForestDensity,
+  fogLevel = 'light',
+  onChangeFogLevel
 }) => {
   const isAlpine = mapViewMode === 'alpine';
   const is3D = mapViewMode === '3d' || mapViewMode === 'alpine';
@@ -169,6 +183,42 @@ export const MapOverlayControls: React.FC<MapOverlayControlsProps> = ({
           >
             Flurries: {showFlurries ? 'ON' : 'OFF'}
           </button>
+        )}
+
+        {isAlpine && onToggleLabels && (
+          <button
+            className={`map-toggle-chip ${showLabels ? 'active-piste' : ''}`}
+            onClick={onToggleLabels}
+            title="Toggle Tactical summit, lift, and trail callouts"
+          >
+            Labels: {showLabels ? 'ON' : 'OFF'}
+          </button>
+        )}
+
+        {isAlpine && onCycleForestDensity && (
+          <button
+            className="map-toggle-chip active-piste"
+            onClick={onCycleForestDensity}
+            title="Cycle 3D forest tree density: Std / Dense / Ultra / Max"
+          >
+            Trees: {ALPINE_FOREST_DENSITY_PRESETS[forestDensity].shortLabel}
+          </button>
+        )}
+
+        {is3D && onChangeFogLevel && (
+          <div className="map-control-pill" title="Adjust 3D atmospheric distance fog">
+            <span className="control-label">FOG:</span>
+            {(['off', 'light', 'medium', 'heavy'] as const).map((lvl) => (
+              <button
+                key={lvl}
+                className={`pill-btn ${fogLevel === lvl ? 'active' : ''}`}
+                onClick={() => onChangeFogLevel(lvl)}
+                title={`Set 3D distance fog to ${lvl}`}
+              >
+                {lvl === 'off' ? 'Off' : lvl === 'light' ? 'Light' : lvl === 'medium' ? 'Med' : 'Heavy'}
+              </button>
+            ))}
+          </div>
         )}
 
         {!isAlpine && (

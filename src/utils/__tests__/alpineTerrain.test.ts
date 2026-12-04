@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ALPINE_FOREST_DENSITY_PRESETS,
   CanopyHeightMap,
   DemGrid,
   chooseDemZoom,
@@ -9,6 +10,8 @@ import {
   decodeTerrariumPixel,
   generateChunkedTreePlacements,
   generateTreePlacements,
+  getDeciduousProbability,
+  getResortDeciduousMix,
   latLonToLocalXZ,
   latLonToMercator,
   localXZToLatLon,
@@ -17,6 +20,7 @@ import {
   sampleElevation,
   sampleNormal
 } from '../alpineTerrain';
+import { ALPINE_LIGHTING_PRESETS, computeAlpineFogDensity } from '../alpineSceneBuilder';
 import { ResortPisteWay } from '../../types/gpx';
 
 describe('alpineTerrain utilities', () => {
@@ -43,7 +47,7 @@ describe('alpineTerrain utilities', () => {
     expect(rtLon).toBeCloseTo(origin.originLon + 0.01, 6);
   });
 
-  it('selects Terrarium zoom 15 for compact resorts like Hunter and zoom 14 for huge bounds', () => {
+  it('selects Terrarium zoom 15 for compact resorts and steps down cleanly to keep stitched tiles <= 64 on huge resorts', () => {
     const hunterOrigin = createGeoOrigin(
       [
         [42.19547, -74.24379],
@@ -53,6 +57,24 @@ describe('alpineTerrain utilities', () => {
     );
     expect(chooseDemZoom(hunterOrigin.bounds, 64)).toBe(15);
 
+    const mammothOrigin = createGeoOrigin(
+      [
+        [37.619, -119.064],
+        [37.669, -118.999]
+      ],
+      1350
+    );
+    expect(chooseDemZoom(mammothOrigin.bounds, 64)).toBe(14);
+
+    const whistlerOrigin = createGeoOrigin(
+      [
+        [50.03, -123.02],
+        [50.14, -122.84]
+      ],
+      1350
+    );
+    expect(chooseDemZoom(whistlerOrigin.bounds, 64)).toBe(13);
+
     const hugeOrigin = createGeoOrigin(
       [
         [50.0, -123.1],
@@ -60,7 +82,7 @@ describe('alpineTerrain utilities', () => {
       ],
       2000
     );
-    expect(chooseDemZoom(hugeOrigin.bounds, 64)).toBe(14);
+    expect(chooseDemZoom(hugeOrigin.bounds, 64)).toBe(12);
   });
 
   it('decodes AWS Terrarium RGB pixels to meters', () => {
@@ -493,5 +515,275 @@ describe('alpineTerrain utilities', () => {
       }
     }
     expect(islandTrees).toBeGreaterThan(0);
+  });
+
+  it('computes ecological deciduous forest probability by region and elevation', () => {
+    // Same (x, z) coordinates isolate the elevation gradient cleanly without spatial noise variance
+    const lowHunter = getDeciduousProbability('hunter', 550, 120, -80);
+    const highHunter = getDeciduousProbability('hunter', 980, 120, -80);
+    expect(lowHunter).toBeGreaterThan(highHunter);
+    expect(highHunter).toBeGreaterThan(0);
+
+    // Sierra / Mammoth is pure subalpine conifer regardless of elevation
+    expect(getDeciduousProbability('mammoth', 2500, 120, -80)).toBe(0);
+    expect(getDeciduousProbability('mammoth', 3200, -200, 300)).toBe(0);
+
+    expect(getResortDeciduousMix('hunter')).toBeGreaterThan(0.4);
+    expect(getResortDeciduousMix('mammoth')).toBe(0);
+  });
+
+  it('assigns mixed deciduous and conifer species on Northeast resorts and pure conifers on Sierra resorts', () => {
+    const origin = createGeoOrigin(
+      [
+        [42.195, -74.230],
+        [42.205, -74.216]
+      ],
+      100
+    );
+    const cols = 33;
+    const rows = 33;
+    const minX = -400;
+    const maxX = 400;
+    const minZ = -400;
+    const maxZ = 400;
+    const elevationsM = new Float32Array(cols * rows);
+    for (let r = 0; r < rows; r++) {
+      const ele = 550 + (r / (rows - 1)) * 200; // 550 m -> 750 m slope
+      for (let c = 0; c < cols; c++) {
+        elevationsM[r * cols + c] = ele;
+      }
+    }
+    const grid: DemGrid = {
+      origin,
+      minX,
+      maxX,
+      minZ,
+      maxZ,
+      widthM: 800,
+      depthM: 800,
+      cols,
+      rows,
+      elevationsM,
+      minEleM: 550,
+      maxEleM: 750
+    };
+
+    const size = 64;
+    const splatData = new Uint8Array(size * size * 4);
+    for (let i = 0; i < size * size; i++) {
+      splatData[i * 4 + 2] = 220; // dense forest across entire grid
+    }
+
+    const hunterForest = generateChunkedTreePlacements({
+      grid,
+      splatData,
+      splatSize: size,
+      pistes: [],
+      tracks: [],
+      resortId: 'hunter'
+    });
+    const hunterTrees = hunterForest.chunks.flatMap((c) => c.trees);
+    expect(hunterTrees.length).toBeGreaterThan(50);
+    const hunterDeciduous = hunterTrees.filter((t) => t.species === 'deciduous').length;
+    const hunterConifer = hunterTrees.filter((t) => t.species === 'conifer').length;
+    expect(hunterDeciduous).toBeGreaterThan(10);
+    expect(hunterConifer).toBeGreaterThan(10);
+    expect(hunterDeciduous + hunterConifer).toBe(hunterTrees.length);
+
+    const mammothForest = generateChunkedTreePlacements({
+      grid,
+      splatData,
+      splatSize: size,
+      pistes: [],
+      tracks: [],
+      resortId: 'mammoth'
+    });
+    const mammothTrees = mammothForest.chunks.flatMap((c) => c.trees);
+    expect(mammothTrees.length).toBeGreaterThan(50);
+    expect(mammothTrees.every((t) => t.species === 'conifer')).toBe(true);
+  });
+
+  it('infills dense full-height canopy trees inside flat CHM forest plateaus while keeping cleared runs empty', () => {
+    const origin = createGeoOrigin(
+      [
+        [42.195, -74.23],
+        [42.205, -74.216]
+      ],
+      100
+    );
+    const cols = 33;
+    const rows = 33;
+    const minX = -400;
+    const maxX = 400;
+    const minZ = -400;
+    const maxZ = 400;
+    const grid: DemGrid = {
+      origin,
+      minX,
+      maxX,
+      minZ,
+      maxZ,
+      widthM: 800,
+      depthM: 800,
+      cols,
+      rows,
+      elevationsM: new Float32Array(cols * rows).fill(650),
+      minEleM: 650,
+      maxEleM: 650
+    };
+
+    const [latSW, lonSW] = localXZToLatLon(origin, minX, maxZ);
+    const [latNE, lonNE] = localXZToLatLon(origin, maxX, minZ);
+    const [cMinX, cMinY] = latLonToMercator(latSW, lonSW);
+    const [cMaxX, cMaxY] = latLonToMercator(latNE, lonNE);
+
+    const size = 128;
+    const splatData = new Uint8Array(size * size * 4);
+    const chmData = new Uint8ClampedArray(size * size * 4);
+    for (let py = 0; py < size; py++) {
+      for (let px = 0; px < size; px++) {
+        const x = minX + (px / (size - 1)) * 800;
+        const idx = (py * size + px) * 4;
+        const clearedRun = Math.abs(x) < 55;
+        splatData[idx + 2] = clearedRun ? 0 : 235;
+        if (!clearedRun) {
+          chmData[idx] = 64; // 16 m closed canopy height
+          chmData[idx + 1] = 235; // ~92% cover
+          chmData[idx + 2] = 0; // zero isolated local peaks -> tests Pass 2 plateau infill specifically
+          chmData[idx + 3] = 255;
+        }
+      }
+    }
+
+    const chm: CanopyHeightMap = {
+      width: size,
+      height: size,
+      mercatorBounds: { minX: cMinX, maxX: cMaxX, minY: cMinY, maxY: cMaxY },
+      heightScale: 0.25,
+      data: chmData
+    };
+
+    const res = generateChunkedTreePlacements({
+      grid,
+      splatData,
+      splatSize: size,
+      pistes: [],
+      tracks: [],
+      resortId: 'mammoth',
+      canopyMap: chm
+    });
+
+    const trees = res.chunks.flatMap((c) => c.trees);
+    expect(trees.length).toBeGreaterThan(800);
+    // Majority of infill includes co-dominant tall trees (>= 1.0 scale, not just tiny saplings)
+    const tallCount = trees.filter((t) => t.scale >= 1.0).length;
+    expect(tallCount).toBeGreaterThan(trees.length * 0.45);
+    // Cleared central ski run stays tree-free
+    const runIntrusions = trees.filter((t) => Math.abs(t.x) < 48).length;
+    expect(runIntrusions).toBe(0);
+  });
+
+  it('scales forest density strictly from standard to extreme across large 10km domains via fast cell skipping', () => {
+    expect(ALPINE_FOREST_DENSITY_PRESETS.standard.chmCaps[0]).toBeLessThan(
+      ALPINE_FOREST_DENSITY_PRESETS.dense.chmCaps[0]
+    );
+    expect(ALPINE_FOREST_DENSITY_PRESETS.dense.chmCaps[0]).toBeLessThan(
+      ALPINE_FOREST_DENSITY_PRESETS.ultra.chmCaps[0]
+    );
+    expect(ALPINE_FOREST_DENSITY_PRESETS.ultra.chmCaps[0]).toBeLessThan(
+      ALPINE_FOREST_DENSITY_PRESETS.extreme.chmCaps[0]
+    );
+
+    const origin = createGeoOrigin(
+      [
+        [50.04, -123.02],
+        [50.13, -122.88]
+      ],
+      100
+    );
+    const cols = 33;
+    const rows = 33;
+    const minX = -5000;
+    const maxX = 5000;
+    const minZ = -5000;
+    const maxZ = 5000;
+    const grid: DemGrid = {
+      origin,
+      minX,
+      maxX,
+      minZ,
+      maxZ,
+      widthM: 10000,
+      depthM: 10000,
+      cols,
+      rows,
+      elevationsM: new Float32Array(cols * rows).fill(900),
+      minEleM: 900,
+      maxEleM: 900
+    };
+
+    const size = 128;
+    const splatData = new Uint8Array(size * size * 4);
+    for (let py = 0; py < size; py++) {
+      for (let px = 0; px < size; px++) {
+        const x = minX + (px / (size - 1)) * 10000;
+        const idx = (py * size + px) * 4;
+        splatData[idx + 2] = Math.abs(x) < 120 ? 0 : 230;
+      }
+    }
+
+    const pStart = localXZToLatLon(origin, 0, -2500);
+    const pEnd = localXZToLatLon(origin, 0, 2500);
+    const piste: ResortPisteWay = {
+      name: 'Central Downhill',
+      difficulty: 'blue',
+      isGlade: false,
+      isArea: false,
+      bounds: [
+        [Math.min(pStart[0], pEnd[0]), Math.min(pStart[1], pEnd[1])],
+        [Math.max(pStart[0], pEnd[0]), Math.max(pStart[1], pEnd[1])]
+      ],
+      coords: [pStart, pEnd]
+    };
+
+    const run = (density: 'standard' | 'dense' | 'ultra' | 'extreme') =>
+      generateChunkedTreePlacements({
+        grid,
+        splatData,
+        splatSize: size,
+        pistes: [piste],
+        tracks: [],
+        resortId: 'whistler',
+        density
+      });
+
+    const std = run('standard');
+    const dense = run('dense');
+    const ultra = run('ultra');
+    const extreme = run('extreme');
+
+    expect(std.totalTrees).toBeLessThan(dense.totalTrees);
+    expect(dense.totalTrees).toBeLessThan(ultra.totalTrees);
+    expect(ultra.totalTrees).toBeLessThan(extreme.totalTrees);
+    // Cleared central trail corridor stays tree-free even at extreme density
+    const intrusions = extreme.chunks
+      .flatMap((c) => c.trees)
+      .filter((t) => Math.abs(t.x) < 85 && Math.abs(t.z) < 2400).length;
+    expect(intrusions).toBe(0);
+  });
+
+  it('scales alpine fog density monotonically across Off, Light, Med, and Heavy presets', () => {
+    const base = ALPINE_LIGHTING_PRESETS.tactical.fogDensity;
+    const off = computeAlpineFogDensity(base, 'off');
+    const light = computeAlpineFogDensity(base, 'light');
+    const medium = computeAlpineFogDensity(base, 'medium');
+    const heavy = computeAlpineFogDensity(base, 'heavy');
+
+    expect(off).toBe(0);
+    expect(light).toBeGreaterThan(0);
+    expect(light).toBeLessThanOrEqual(base * 0.4);
+    expect(light).toBeLessThan(medium);
+    expect(medium).toBeLessThan(heavy);
+    expect(heavy).toBe(base);
   });
 });

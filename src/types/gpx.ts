@@ -2,6 +2,8 @@ export type UnitSystem = 'imperial' | 'metric';
 
 export type MapViewMode = '2d' | '3d' | 'alpine';
 
+export type FogLevel = 'off' | 'light' | 'medium' | 'heavy';
+
 export type ColorMode =
   | 'speed-whistler'
   | 'speed-parkcity'

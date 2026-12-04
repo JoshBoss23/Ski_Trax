@@ -11,12 +11,20 @@ export interface InterpolatedTrackFrame {
   segType: number;
   timeOffsetSec: number;
   bearingDeg: number;
+  /** Instantaneous smooth spline travel heading in degrees [0, 360) */
+  tangentBearingDeg: number;
+  /** Signed instantaneous turn rate in rad/s (+ = turning right/CW, - = turning left/CCW) */
+  turnRateRadPerSec: number;
   /** Signed slope grade in percent (negative = downhill, positive = uphill) */
   gradePct: number;
   /** Signed slope angle in degrees (negative = downhill, positive = uphill) */
   slopeDeg: number;
   pointIndex: number;
   isGap: boolean;
+  /** True when currently riding an aerial lift/gondola (not a surface carpet/rope or brief lodge speck) */
+  isAerialLiftRide: boolean;
+  /** Smooth boarding/unloading clearance ramp [0..1] along aerial lift spans */
+  liftClearanceFactor: number;
   lookAheadLat: number;
   lookAheadLon: number;
   lookAheadEleM: number;
@@ -145,8 +153,206 @@ export function findBracketIndex(points: CompactPoint[], targetSec: number): num
 }
 
 /**
- * Continuously interpolate track telemetry at `timeSec` and compute a look-ahead
- * target `lookAheadMeters` down the track for smooth 3D POV/Chase camera tracking.
+ * Bounded spatial pre-smoothing for undersampled GPX tracks during 3D POV/Chase playback.
+ * Smooths downhill jitter across 3 Gaussian passes while clamping every point within
+ * `maxDeviationM` (default 3.0 m) of its original raw GPS coordinate.
+ */
+export function smoothTrackPointsForPlayback(
+  points: CompactPoint[],
+  maxDeviationM = 3.0
+): CompactPoint[] {
+  if (!points || points.length < 3) return points ? [...points] : [];
+
+  const result: CompactPoint[] = points.map((p) => [p[0], p[1], p[2], p[3], p[4], p[5]]);
+  let segStart = 0;
+
+  const smoothSegment = (start: number, end: number) => {
+    const len = end - start + 1;
+    if (len < 3 || points[start][4] === 2 || points[start][4] === -1) return;
+
+    for (let pass = 0; pass < 3; pass++) {
+      const prevPass: CompactPoint[] = result
+        .slice(start, end + 1)
+        .map((p) => [p[0], p[1], p[2], p[3], p[4], p[5]]);
+
+      for (let k = 1; k < len - 1; k++) {
+        const a = prevPass[k - 1];
+        const b = prevPass[k];
+        const c = prevPass[k + 1];
+        const raw = points[start + k];
+
+        let smLat = a[0] * 0.22 + b[0] * 0.56 + c[0] * 0.22;
+        let smLon = a[1] * 0.22 + b[1] * 0.56 + c[1] * 0.22;
+        const smEle = a[2] * 0.22 + b[2] * 0.56 + c[2] * 0.22;
+
+        const devM = haversineMeters(raw[0], raw[1], smLat, smLon);
+        if (devM > maxDeviationM && devM > 1e-6) {
+          const ratio = maxDeviationM / devM;
+          smLat = raw[0] + (smLat - raw[0]) * ratio;
+          smLon = raw[1] + (smLon - raw[1]) * ratio;
+        }
+
+        // Preserve raw speed verbatim so adjacent skiing points never bleed into stationary pauses
+        result[start + k] = [smLat, smLon, smEle, raw[3], raw[4], raw[5]];
+      }
+    }
+  };
+
+  for (let i = 1; i < points.length; i++) {
+    if (
+      isSegmentGap(points[i - 1], points[i]) ||
+      points[i][4] !== points[i - 1][4] ||
+      points[i][5] - points[i - 1][5] > 12
+    ) {
+      smoothSegment(segStart, i - 1);
+      segStart = i;
+    }
+  }
+  smoothSegment(segStart, points.length - 1);
+
+  return result;
+}
+
+function evalCatmullRomSegment(
+  p0: CompactPoint,
+  p1: CompactPoint,
+  p2: CompactPoint,
+  p3: CompactPoint,
+  u: number
+): [number, number, number] {
+  const cosLat = Math.max(0.15, Math.cos(p1[0] * DEG_TO_RAD));
+  const mPerLon = 111320 * cosLat;
+  const mPerLat = 110540;
+
+  const toXY = (p: CompactPoint): [number, number, number] => [
+    (p[1] - p1[1]) * mPerLon,
+    (p[0] - p1[0]) * mPerLat,
+    p[2]
+  ];
+
+  const v1 = toXY(p1);
+  const v2 = toXY(p2);
+  // Use reflected phantom points at segment boundaries to keep C1 tangents smooth
+  const rawV0 = toXY(p0);
+  const v0: [number, number, number] =
+    p0 === p1 ? [v1[0] - (v2[0] - v1[0]), v1[1] - (v2[1] - v1[1]), v1[2] - (v2[2] - v1[2])] : rawV0;
+  const rawV3 = toXY(p3);
+  const v3: [number, number, number] =
+    p3 === p2 ? [v2[0] + (v2[0] - v1[0]), v2[1] + (v2[1] - v1[1]), v2[2] + (v2[2] - v1[2])] : rawV3;
+
+  const d01 = Math.hypot(v1[0] - v0[0], v1[1] - v0[1]);
+  const d12 = Math.hypot(v2[0] - v1[0], v2[1] - v1[1]);
+  const d23 = Math.hypot(v3[0] - v2[0], v3[1] - v2[1]);
+
+  if (d12 < 1e-4) {
+    return [
+      p1[0] + (p2[0] - p1[0]) * u,
+      p1[1] + (p2[1] - p1[1]) * u,
+      p1[2] + (p2[2] - p1[2]) * u
+    ];
+  }
+
+  // Centripetal knot parameterization (alpha = 0.5 -> sqrt(distance))
+  const t0 = 0;
+  const t1 = t0 + Math.sqrt(Math.max(1e-3, d01));
+  const t2 = t1 + Math.sqrt(Math.max(1e-3, d12));
+  const t3 = t2 + Math.sqrt(Math.max(1e-3, d23));
+  const t = t1 + u * (t2 - t1);
+
+  const mix3 = (
+    a: [number, number, number],
+    b: [number, number, number],
+    ta: number,
+    tb: number
+  ): [number, number, number] => {
+    const dt = tb - ta;
+    if (dt < 1e-6) return a;
+    const w = (t - ta) / dt;
+    return [a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w];
+  };
+
+  const a1 = mix3(v0, v1, t0, t1);
+  const a2 = mix3(v1, v2, t1, t2);
+  const a3 = mix3(v2, v3, t2, t3);
+  const b1 = mix3(a1, a2, t0, t2);
+  const b2 = mix3(a2, a3, t1, t3);
+  const c = mix3(b1, b2, t1, t2);
+
+  return [p1[0] + c[1] / mPerLat, p1[1] + c[0] / mPerLon, c[2]];
+}
+
+function evalSplineAtTime(
+  points: CompactPoint[],
+  targetSec: number
+): {
+  lat: number;
+  lon: number;
+  eleM: number;
+  speedKmh: number;
+  segType: number;
+  idx: number;
+  nextIdx: number;
+  gap: boolean;
+  clampedT: number;
+} {
+  const firstT = points[0][5];
+  const lastT = points[points.length - 1][5];
+  const clampedT = Math.max(firstT, Math.min(lastT, targetSec));
+  const idx = findBracketIndex(points, clampedT);
+  const nextIdx = Math.min(points.length - 1, idx + 1);
+  const p1 = points[idx];
+  const p2 = points[nextIdx];
+
+  const gap = idx !== nextIdx && isSegmentGap(p1, p2);
+  const span = p2[5] - p1[5];
+  const frac = !gap && span > 1e-6 ? Math.max(0, Math.min(1, (clampedT - p1[5]) / span)) : 0;
+
+  let lat = p1[0];
+  let lon = p1[1];
+  let eleM = p1[2];
+
+  if (!gap && idx !== nextIdx) {
+    const canPrev =
+      idx > 0 &&
+      !isSegmentGap(points[idx - 1], p1) &&
+      points[idx - 1][4] === p1[4] &&
+      p1[5] - points[idx - 1][5] <= 8;
+    const canNext =
+      nextIdx + 1 < points.length &&
+      !isSegmentGap(p2, points[nextIdx + 1]) &&
+      points[nextIdx + 1][4] === p2[4] &&
+      points[nextIdx + 1][5] - p2[5] <= 8;
+
+    const p0 = canPrev ? points[idx - 1] : p1;
+    const p3 = canNext ? points[nextIdx + 1] : p2;
+    [lat, lon, eleM] = evalCatmullRomSegment(p0, p1, p2, p3, frac);
+  }
+
+  let speedKmh = gap ? 0 : p1[3] + (p2[3] - p1[3]) * frac;
+  if (!gap && idx !== nextIdx && span >= 8) {
+    const segDistM = haversineMeters(p1[0], p1[1], p2[0], p2[1]);
+    const intervalSpeedKmh = (segDistM / span) * 3.6;
+    if (intervalSpeedKmh < 3.5) {
+      const pauseSpeedKmh = intervalSpeedKmh < 1.2 ? 0 : intervalSpeedKmh;
+      const rampSec = Math.min(3.0, span * 0.25);
+      const tFromStart = clampedT - p1[5];
+      const tToEnd = p2[5] - clampedT;
+      if (rampSec > 1e-6 && tFromStart < rampSec) {
+        speedKmh = p1[3] + (pauseSpeedKmh - p1[3]) * (tFromStart / rampSec);
+      } else if (rampSec > 1e-6 && tToEnd < rampSec) {
+        speedKmh = p2[3] + (pauseSpeedKmh - p2[3]) * (tToEnd / rampSec);
+      } else {
+        speedKmh = pauseSpeedKmh;
+      }
+    }
+  }
+  const segType = frac < 0.5 ? p1[4] : p2[4];
+  return { lat, lon, eleM, speedKmh, segType, idx, nextIdx, gap, clampedT };
+}
+
+/**
+ * Continuously interpolate track telemetry at `timeSec` via a Centripetal Catmull-Rom spline
+ * and compute a look-ahead target `lookAheadMeters` down the track for smooth 3D POV/Chase tracking.
  */
 export function interpolateTrackAtTime(
   points: CompactPoint[],
@@ -165,10 +371,14 @@ export function interpolateTrackAtTime(
       segType: p[4],
       timeOffsetSec: p[5],
       bearingDeg: 0,
+      tangentBearingDeg: 0,
+      turnRateRadPerSec: 0,
       gradePct: 0,
       slopeDeg: 0,
       pointIndex: 0,
       isGap: false,
+      isAerialLiftRide: false,
+      liftClearanceFactor: 0,
       lookAheadLat: laLat,
       lookAheadLon: laLon,
       lookAheadEleM: p[2],
@@ -176,23 +386,8 @@ export function interpolateTrackAtTime(
     };
   }
 
-  const firstT = points[0][5];
-  const lastT = points[points.length - 1][5];
-  const clampedT = Math.max(firstT, Math.min(lastT, timeSec));
-  const idx = findBracketIndex(points, clampedT);
-  const nextIdx = Math.min(points.length - 1, idx + 1);
-  const p0 = points[idx];
-  const p1 = points[nextIdx];
-
-  const gap = idx !== nextIdx && isSegmentGap(p0, p1);
-  const span = p1[5] - p0[5];
-  const frac = !gap && span > 1e-6 ? Math.max(0, Math.min(1, (clampedT - p0[5]) / span)) : 0;
-
-  const lat = p0[0] + (p1[0] - p0[0]) * frac;
-  const lon = p0[1] + (p1[1] - p0[1]) * frac;
-  const eleM = p0[2] + (p1[2] - p0[2]) * frac;
-  const speedKmh = p0[3] + (p1[3] - p0[3]) * frac;
-  const segType = frac < 0.5 ? p0[4] : p1[4];
+  const curState = evalSplineAtTime(points, timeSec);
+  const { lat, lon, eleM, speedKmh, segType, idx, nextIdx, gap, clampedT } = curState;
 
   // Walk forward along the track to find a smooth look-ahead point
   let accDist = 0;
@@ -266,6 +461,85 @@ export function interpolateTrackAtTime(
   const gradePct = Math.max(-120, Math.min(120, (deltaEle / horizDist) * 100));
   const slopeDeg = Math.atan2(deltaEle, horizDist) * RAD_TO_DEG;
 
+  // Compute continuous instantaneous spline tangent, signed turn rate & aerial lift ramp
+  let tangentBearingDeg = bearingDeg;
+  let turnRateRadPerSec = 0;
+  let isAerialLiftRide = false;
+  let liftClearanceFactor = 0;
+
+  if (!gap) {
+    // Find current contiguous non-gap time window boundaries
+    let segMinIdx = idx;
+    while (
+      segMinIdx > 0 &&
+      !isSegmentGap(points[segMinIdx - 1], points[segMinIdx]) &&
+      points[segMinIdx - 1][4] === segType
+    ) {
+      segMinIdx--;
+    }
+    let segMaxIdx = nextIdx;
+    while (
+      segMaxIdx + 1 < points.length &&
+      !isSegmentGap(points[segMaxIdx], points[segMaxIdx + 1]) &&
+      points[segMaxIdx + 1][4] === segType
+    ) {
+      segMaxIdx++;
+    }
+
+    if (segType === 2) {
+      const liftSpanDistM = haversineMeters(
+        points[segMinIdx][0],
+        points[segMinIdx][1],
+        points[segMaxIdx][0],
+        points[segMaxIdx][1]
+      );
+      const liftEleDeltaM = Math.abs(points[segMaxIdx][2] - points[segMinIdx][2]);
+      isAerialLiftRide =
+        liftSpanDistM >= 80 && (liftEleDeltaM >= 18 || liftSpanDistM >= 250);
+      if (isAerialLiftRide) {
+        const dStart = haversineMeters(points[segMinIdx][0], points[segMinIdx][1], lat, lon);
+        const dEnd = haversineMeters(lat, lon, points[segMaxIdx][0], points[segMaxIdx][1]);
+        const u = Math.max(0, Math.min(1, Math.min(dStart, dEnd) / 26));
+        liftClearanceFactor = u * u * (3 - 2 * u);
+      }
+    }
+
+    if (speedKmh >= 2.0) {
+      const segMinT = points[segMinIdx][5];
+      const segMaxT = points[segMaxIdx][5];
+
+      const tTanMinus = Math.max(segMinT, clampedT - 0.35);
+      const tTanPlus = Math.min(segMaxT, clampedT + 0.35);
+      if (tTanPlus - tTanMinus > 0.05) {
+        const sA = evalSplineAtTime(points, tTanMinus);
+        const sB = evalSplineAtTime(points, tTanPlus);
+        if (haversineMeters(sA.lat, sA.lon, sB.lat, sB.lon) >= 0.4) {
+          tangentBearingDeg = computeBearingDeg(sA.lat, sA.lon, sB.lat, sB.lon);
+        }
+      }
+
+      if (segType !== 2 && speedKmh >= 3.0) {
+        const win = 0.75;
+        const tBefore = clampedT - win;
+        const tAfter = clampedT + win;
+        if (tBefore >= segMinT && tAfter <= segMaxT) {
+          const sBefore = evalSplineAtTime(points, tBefore);
+          const sAfter = evalSplineAtTime(points, tAfter);
+          const dIn = haversineMeters(sBefore.lat, sBefore.lon, lat, lon);
+          const dOut = haversineMeters(lat, lon, sAfter.lat, sAfter.lon);
+          if (dIn >= 0.4 && dOut >= 0.4) {
+            const bIn = computeBearingDeg(sBefore.lat, sBefore.lon, lat, lon);
+            const bOut = computeBearingDeg(lat, lon, sAfter.lat, sAfter.lon);
+            let diffDeg = normalizeBearingDeg(bOut) - normalizeBearingDeg(bIn);
+            if (diffDeg > 180) diffDeg -= 360;
+            if (diffDeg < -180) diffDeg += 360;
+            turnRateRadPerSec = Math.max(-1.8, Math.min(1.8, (diffDeg * DEG_TO_RAD) / win));
+          }
+        }
+      }
+    }
+  }
+
   const compactPoint: CompactPoint = [lat, lon, eleM, speedKmh, segType, clampedT];
 
   return {
@@ -276,10 +550,14 @@ export function interpolateTrackAtTime(
     segType,
     timeOffsetSec: clampedT,
     bearingDeg,
+    tangentBearingDeg,
+    turnRateRadPerSec,
     gradePct,
     slopeDeg,
     pointIndex: idx,
     isGap: gap,
+    isAerialLiftRide,
+    liftClearanceFactor,
     lookAheadLat: lookLat,
     lookAheadLon: lookLon,
     lookAheadEleM: lookEle,
@@ -358,7 +636,8 @@ export function computePovCameraPose(
   }
 
   const baseEyeClearanceM =
-    mode === 'pov' ? 7 + 3 * terrainExaggeration : 32 + 12 * terrainExaggeration;
+    (mode === 'pov' ? 7 + 3 * terrainExaggeration : 32 + 12 * terrainExaggeration) +
+    (mode === 'pov' && frame.liftClearanceFactor > 0 ? 8.0 * frame.liftClearanceFactor : 0);
   let hardFloorEyeAltM = localMaxGround + baseEyeClearanceM;
 
   // 4. Terrain-adaptive realistic gaze pitch

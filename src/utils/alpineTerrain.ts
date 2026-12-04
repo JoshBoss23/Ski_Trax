@@ -58,6 +58,7 @@ export interface TreePlacement {
   widthScale?: number;
   yaw: number;
   seed: number;
+  species?: 'conifer' | 'deciduous';
 }
 
 export interface TreePlacementResult {
@@ -134,7 +135,7 @@ export function computeAllometricTreeScales(
   const clampedH = Math.max(2.2, Math.min(30, heightM));
   const heightScale = clampedH / BASE_TREE_H;
   const crownRadiusM =
-    Math.max(1.15, Math.min(3.35, 0.105 * clampedH + 0.95)) * (0.86 + 0.28 * randVal);
+    Math.max(1.28, Math.min(3.65, 0.115 * clampedH + 1.12)) * (0.88 + 0.24 * randVal);
   const widthScale = crownRadiusM / BASE_TREE_R;
   return { heightScale, widthScale };
 }
@@ -204,6 +205,67 @@ const RESORT_TREELINE_M: Record<string, number> = {
   'timberline-wv': 1400,
   'canaan-valley': 1400
 };
+
+const NORTHEAST_DECIDUOUS_RESORTS = new Set([
+  'hunter',
+  'killington',
+  'sugarbush',
+  'stratton',
+  'smugglers-notch',
+  'blue-mtn',
+  'camelback',
+  'elk-mtn',
+  'timberline-wv',
+  'canaan-valley'
+]);
+
+const ROCKIES_ASPEN_RESORTS = new Set([
+  'vail',
+  'breckenridge',
+  'keystone',
+  'park-city',
+  'snowbasin'
+]);
+
+/**
+ * Ecological deciduous probability (0..1) based on region, elevation (hardwoods dominate
+ * lower/mid East Coast slopes; spruce-fir takes over near summits), and low-frequency grove noise.
+ */
+export function getDeciduousProbability(
+  resortId: string,
+  eleM: number,
+  x: number,
+  z: number
+): number {
+  let baseProb = 0;
+  if (NORTHEAST_DECIDUOUS_RESORTS.has(resortId)) {
+    if (eleM <= 800) {
+      baseProb = 0.66;
+    } else if (eleM >= 1060) {
+      baseProb = 0.18;
+    } else {
+      const t = (eleM - 800) / (1060 - 800);
+      baseProb = 0.66 - t * (0.66 - 0.18);
+    }
+  } else if (ROCKIES_ASPEN_RESORTS.has(resortId)) {
+    if (eleM < 2750) {
+      baseProb = 0.14;
+    } else if (eleM < 2950) {
+      baseProb = 0.14 * (1 - (eleM - 2750) / 200);
+    }
+  }
+
+  if (baseProb <= 0) return 0;
+  const grove =
+    Math.sin(x * 0.011 + Math.cos(z * 0.009) * 1.8) * Math.cos(z * 0.013 - x * 0.006);
+  return Math.max(0, Math.min(0.95, baseProb + grove * 0.24));
+}
+
+export function getResortDeciduousMix(resortId: string): number {
+  if (NORTHEAST_DECIDUOUS_RESORTS.has(resortId)) return 0.58;
+  if (ROCKIES_ASPEN_RESORTS.has(resortId)) return 0.08;
+  return 0.0;
+}
 
 export function getResortTreelineM(resortId: string): number {
   return RESORT_TREELINE_M[resortId] ?? 2400;
@@ -431,14 +493,16 @@ async function fetchStitchedTiles(
 }
 
 export function chooseDemZoom(bounds: GeoBounds, maxTiles = 64): number {
-  const [txMin15, tyMin15] = latLonToTileFloat(bounds.maxLat, bounds.minLon, 15);
-  const [txMax15, tyMax15] = latLonToTileFloat(bounds.minLat, bounds.maxLon, 15);
-  const cols = Math.floor(txMax15) - Math.floor(txMin15) + 1;
-  const rows = Math.floor(tyMax15) - Math.floor(tyMin15) + 1;
-  if (cols > 0 && rows > 0 && cols * rows <= maxTiles) {
-    return 15;
+  for (let z = 15; z >= 10; z--) {
+    const [txMin, tyMin] = latLonToTileFloat(bounds.maxLat, bounds.minLon, z);
+    const [txMax, tyMax] = latLonToTileFloat(bounds.minLat, bounds.maxLon, z);
+    const cols = Math.floor(txMax) - Math.floor(txMin) + 1;
+    const rows = Math.floor(tyMax) - Math.floor(tyMin) + 1;
+    if (cols > 0 && rows > 0 && cols * rows <= maxTiles) {
+      return z;
+    }
   }
-  return 14;
+  return 10;
 }
 
 export async function loadResortDemGrid(
@@ -737,8 +801,8 @@ export async function buildResortMasks(options: {
     }
   }
 
-  // 3. Use local 1m CHM map when available, otherwise fetch Esri World_Imagery z=15 tiles
-  const satZoom = 15;
+  // 3. Use local 1m CHM map when available, otherwise fetch Esri World_Imagery tiles sized to <= 64 tiles
+  const satZoom = chooseDemZoom(grid.origin.bounds, 64);
   const satTiles = canopyMap
     ? null
     : await fetchStitchedTiles(
@@ -988,7 +1052,7 @@ export async function buildResortMasks(options: {
           canopy *= (ny - nyMinCliff) / (nyMaxCliff - nyMinCliff);
         }
 
-        if (canopy > 0) {
+        if (!canopyMap && canopy > 0) {
           const eTop = elevationsM[row0 + c0] + (elevationsM[row0 + c1] - elevationsM[row0 + c0]) * tx;
           const eBot = elevationsM[row1 + c0] + (elevationsM[row1 + c1] - elevationsM[row1 + c0]) * tx;
           const eleM = eTop + (eBot - eTop) * ty;
@@ -1149,6 +1213,53 @@ export function generateTreePlacements(options: {
   };
 }
 
+export type AlpineForestDensity = 'standard' | 'dense' | 'ultra' | 'extreme';
+
+export const ALPINE_FOREST_DENSITY_PRESETS: Record<
+  AlpineForestDensity,
+  {
+    label: string;
+    shortLabel: string;
+    chmCaps: [number, number, number];
+    fallbackCaps: [number, number, number];
+    chmSteps: [number, number, number];
+    fallbackSteps: [number, number, number];
+  }
+> = {
+  standard: {
+    label: 'Standard',
+    shortLabel: 'Std',
+    chmCaps: [110000, 70000, 50000],
+    fallbackCaps: [60000, 40000, 30000],
+    chmSteps: [5.6, 8.0, 12.0],
+    fallbackSteps: [4.2, 6.5, 10.5]
+  },
+  dense: {
+    label: 'Dense',
+    shortLabel: 'Dense',
+    chmCaps: [185000, 120000, 85000],
+    fallbackCaps: [95000, 60000, 45000],
+    chmSteps: [4.4, 6.2, 9.4],
+    fallbackSteps: [3.5, 5.4, 8.6]
+  },
+  ultra: {
+    label: 'Ultra',
+    shortLabel: 'Ultra',
+    chmCaps: [290000, 185000, 135000],
+    fallbackCaps: [150000, 95000, 70000],
+    chmSteps: [3.6, 5.1, 7.8],
+    fallbackSteps: [2.9, 4.5, 7.2]
+  },
+  extreme: {
+    label: 'Extreme',
+    shortLabel: 'Max',
+    chmCaps: [440000, 280000, 220000],
+    fallbackCaps: [220000, 140000, 105000],
+    chmSteps: [3.0, 4.3, 6.5],
+    fallbackSteps: [2.5, 3.8, 6.0]
+  }
+};
+
 /**
  * Generates priority-banded trees and partitions them into an N x N grid of frustum-culled TreeChunks.
  * When a 1m LiDAR-trained CanopyHeightMap is provided, trees are placed at detected individual crown
@@ -1160,7 +1271,9 @@ export function generateChunkedTreePlacements(options: {
   splatSize: number;
   pistes: ResortPisteWay[];
   tracks: SkiTrackDataset[];
+  resortId?: string;
   canopyMap?: CanopyHeightMap | null;
+  density?: AlpineForestDensity;
   chunkDivs?: number;
   maxCorridor?: number;
   maxMid?: number;
@@ -1173,13 +1286,19 @@ export function generateChunkedTreePlacements(options: {
     splatSize,
     pistes,
     tracks,
+    resortId,
     canopyMap = null,
+    density = 'dense',
     seed = 4219
   } = options;
-  const chunkDivs = options.chunkDivs ?? (canopyMap ? 16 : 12);
-  const maxCorridor = options.maxCorridor ?? (canopyMap ? 85000 : 45000);
-  const maxMid = options.maxMid ?? (canopyMap ? 55000 : 32000);
-  const maxOuter = options.maxOuter ?? (canopyMap ? 40000 : 23000);
+  const preset = ALPINE_FOREST_DENSITY_PRESETS[density];
+  const chunkDivs =
+    options.chunkDivs ??
+    Math.max(14, Math.min(28, Math.round(Math.max(grid.widthM, grid.depthM) / 500)));
+  const maxCorridor =
+    options.maxCorridor ?? (canopyMap ? preset.chmCaps[0] : preset.fallbackCaps[0]);
+  const maxMid = options.maxMid ?? (canopyMap ? preset.chmCaps[1] : preset.fallbackCaps[1]);
+  const maxOuter = options.maxOuter ?? (canopyMap ? preset.chmCaps[2] : preset.fallbackCaps[2]);
 
   // 1. 256x256 2-pass Chamfer distance-to-trail field in meters
   const distN = 256;
@@ -1297,6 +1416,53 @@ export function generateChunkedTreePlacements(options: {
 
   const pad = 25;
 
+  // Shared cell-skipping lattice iterator over distGrid so huge domains (350 km^2+) skip barren rock/glacier cells
+  const visitBandLattice = (
+    step: number,
+    minDist: number,
+    maxDist: number,
+    onSample: (jx: number, jz: number, dM: number) => void
+  ) => {
+    const originX = grid.minX + pad;
+    const originZ = grid.minZ + pad;
+    const limitX = grid.maxX - pad;
+    const limitZ = grid.maxZ - pad;
+    const padMargin = diagM + step * 0.5;
+
+    for (let r = 0; r < distN; r++) {
+      const lowZ = Math.max(originZ, grid.minZ + r * dzM);
+      const highZ = Math.min(limitZ, grid.minZ + (r + 1) * dzM);
+      if (lowZ >= highZ) continue;
+      let kz0 = Math.max(0, Math.floor((lowZ - originZ) / step));
+      while (originZ + kz0 * step < lowZ) kz0++;
+
+      for (let c = 0; c < distN; c++) {
+        const cellD = distGrid[r * distN + c];
+        if (cellD > maxDist + padMargin || cellD < minDist - padMargin) continue;
+
+        const lowX = Math.max(originX, grid.minX + c * dxM);
+        const highX = Math.min(limitX, grid.minX + (c + 1) * dxM);
+        if (lowX >= highX) continue;
+        let kx0 = Math.max(0, Math.floor((lowX - originX) / step));
+        while (originX + kx0 * step < lowX) kx0++;
+
+        for (let kz = kz0; ; kz++) {
+          const z = originZ + kz * step;
+          if (z >= highZ) break;
+          for (let kx = kx0; ; kx++) {
+            const x = originX + kx * step;
+            if (x >= highX) break;
+            const jx = x + (rand() - 0.5) * step * 0.85;
+            const jz = z + (rand() - 0.5) * step * 0.85;
+            const dM = sampleDistM(jx, jz);
+            if (dM <= minDist || dM > maxDist) continue;
+            onSample(jx, jz, dM);
+          }
+        }
+      }
+    }
+  };
+
   if (canopyMap) {
     const { minX: cMinX, maxX: cMaxX, minY: cMinY, maxY: cMaxY } = canopyMap.mercatorBounds;
     const cSpanX = cMaxX - cMinX;
@@ -1358,17 +1524,22 @@ export function generateChunkedTreePlacements(options: {
         const [, ny] = sampleNormal(grid, jx, jz, 1.0);
         if (ny < 0.68) continue;
 
-        const y = sampleElevation(grid, jx, jz) - 0.25;
+        const eleM = sampleElevation(grid, jx, jz);
+        const y = eleM - 0.25;
         const { heightScale, widthScale } = computeAllometricTreeScales(peakH, rand());
+        const decProb = resortId ? getDeciduousProbability(resortId, eleM, jx, jz) : 0;
+        const species: 'conifer' | 'deciduous' =
+          decProb > 0 && rand() < decProb ? 'deciduous' : 'conifer';
         const dM = sampleDistM(jx, jz);
         const tree: TreePlacement = {
           x: jx,
           y,
           z: jz,
           scale: heightScale,
-          widthScale,
+          widthScale: species === 'deciduous' ? widthScale * 1.18 : widthScale,
           yaw: rand() * Math.PI * 2,
-          seed: rand()
+          seed: rand(),
+          species
         };
         if (dM <= 160) corridorList.push(tree);
         else if (dM <= 480) midList.push(tree);
@@ -1376,35 +1547,55 @@ export function generateChunkedTreePlacements(options: {
       }
     }
 
-    // Pass 2: Trailside understory saplings strictly inside solid closed canopy (never in clearings)
-    const underStep = 7.5;
-    for (let z = grid.minZ + pad; z < grid.maxZ - pad; z += underStep) {
-      for (let x = grid.minX + pad; x < grid.maxX - pad; x += underStep) {
-        const jx = x + (rand() - 0.5) * underStep * 0.85;
-        const jz = z + (rand() - 0.5) * underStep * 0.85;
-        if (sampleDistM(jx, jz) > 110) continue;
-        if (sampleCanopy(jx, jz) < 0.35) continue;
+    // Pass 2: 3-band closed-canopy CHM infill strictly inside dense forest plateaus (keeps clearings & trails open)
+    const runChmInfillBand = (
+      step: number,
+      minDist: number,
+      maxDist: number,
+      minCanopy: number,
+      minCover: number,
+      minHeightM: number,
+      probMul: number,
+      probCap: number,
+      saplingFrac: number,
+      baseHeightFrac: number,
+      out: TreePlacement[]
+    ) => {
+      visitBandLattice(step, minDist, maxDist, (jx, jz) => {
+        if (sampleCanopy(jx, jz) < minCanopy) return;
 
-        // Sample exact CHM via localXZToLatLon
         const [lat, lon] = localXZToLatLon(grid.origin, jx, jz);
         const { heightM, cover01 } = sampleCanopyHeightMap(canopyMap, lat, lon);
-        if (cover01 < 0.65 || heightM < 5.0 || rand() >= 0.45) continue;
+        if (cover01 < minCover || heightM < minHeightM) return;
+        if (rand() >= Math.min(probCap, cover01 * probMul)) return;
 
         const [, ny] = sampleNormal(grid, jx, jz, 1.0);
-        if (ny < 0.68) continue;
-        const sapH = Math.max(2.4, Math.min(6.2, heightM * (0.30 + rand() * 0.22)));
-        const { heightScale, widthScale } = computeAllometricTreeScales(sapH, rand());
-        corridorList.push({
+        if (ny < 0.68) return;
+        const eleM = sampleElevation(grid, jx, jz);
+        const isSapling = saplingFrac > 0 && rand() < saplingFrac;
+        const treeH = isSapling
+          ? Math.max(2.6, Math.min(6.6, heightM * (0.30 + rand() * 0.24)))
+          : heightM * (baseHeightFrac + rand() * 0.26);
+        const { heightScale, widthScale } = computeAllometricTreeScales(treeH, rand());
+        const decProb = resortId ? getDeciduousProbability(resortId, eleM, jx, jz) : 0;
+        const species: 'conifer' | 'deciduous' =
+          decProb > 0 && rand() < decProb ? 'deciduous' : 'conifer';
+        out.push({
           x: jx,
-          y: sampleElevation(grid, jx, jz) - 0.25,
+          y: eleM - 0.25,
           z: jz,
           scale: heightScale,
-          widthScale,
+          widthScale: species === 'deciduous' ? widthScale * 1.18 : widthScale,
           yaw: rand() * Math.PI * 2,
-          seed: rand()
+          seed: rand(),
+          species
         });
-      }
-    }
+      });
+    };
+
+    runChmInfillBand(preset.chmSteps[0], -1, 180, 0.22, 0.48, 4.0, 0.94, 0.86, 0.30, 0.72, corridorList);
+    runChmInfillBand(preset.chmSteps[1], 180, 550, 0.26, 0.54, 4.5, 0.78, 0.78, 0.0, 0.74, midList);
+    runChmInfillBand(preset.chmSteps[2], 550, Infinity, 0.30, 0.60, 5.0, 0.65, 0.65, 0.0, 0.78, outerList);
   } else {
     const runBand = (
       step: number,
@@ -1417,38 +1608,38 @@ export function generateChunkedTreePlacements(options: {
       scaleRange: number,
       out: TreePlacement[]
     ) => {
-      for (let z = grid.minZ + pad; z < grid.maxZ - pad; z += step) {
-        for (let x = grid.minX + pad; x < grid.maxX - pad; x += step) {
-          const jx = x + (rand() - 0.5) * step * 0.85;
-          const jz = z + (rand() - 0.5) * step * 0.85;
-          const dM = sampleDistM(jx, jz);
-          if (dM <= minDist || dM > maxDist) continue;
-          const canopy = sampleCanopy(jx, jz);
-          if (canopy < minCanopy || rand() > Math.min(1, canopy * probMul)) continue;
-          const [, ny] = sampleNormal(grid, jx, jz, 1.0);
-          if (ny < 0.75) continue;
+      visitBandLattice(step, minDist, maxDist, (jx, jz) => {
+        const canopy = sampleCanopy(jx, jz);
+        if (canopy < minCanopy || rand() > Math.min(1, canopy * probMul)) return;
+        const [, ny] = sampleNormal(grid, jx, jz, 1.0);
+        if (ny < 0.75) return;
 
-          const y = sampleElevation(grid, jx, jz) - 0.25;
-          const isSapling = saplingFrac > 0 && rand() < saplingFrac;
-          const scale = isSapling ? 0.56 + rand() * 0.30 : scaleMin + rand() * scaleRange;
-          out.push({
-            x: jx,
-            y,
-            z: jz,
-            scale,
-            yaw: rand() * Math.PI * 2,
-            seed: rand()
-          });
-        }
-      }
+        const eleM = sampleElevation(grid, jx, jz);
+        const y = eleM - 0.25;
+        const isSapling = saplingFrac > 0 && rand() < saplingFrac;
+        const scale = isSapling ? 0.56 + rand() * 0.30 : scaleMin + rand() * scaleRange;
+        const decProb = resortId ? getDeciduousProbability(resortId, eleM, jx, jz) : 0;
+        const species: 'conifer' | 'deciduous' =
+          decProb > 0 && rand() < decProb ? 'deciduous' : 'conifer';
+        out.push({
+          x: jx,
+          y,
+          z: jz,
+          scale,
+          widthScale: species === 'deciduous' ? scale * 1.18 : undefined,
+          yaw: rand() * Math.PI * 2,
+          seed: rand(),
+          species
+        });
+      });
     };
 
-    // Band 1: dense 4.8 m wall-to-wall trailside corridor (0..140 m), 28% understory saplings
-    runBand(4.8, -1, 140, 0.14, 1.18, 0.28, 0.92, 0.92, corridorList);
+    // Band 1: dense trailside corridor (0..140 m), 28% understory saplings
+    runBand(preset.fallbackSteps[0], -1, 140, 0.14, 1.25, 0.28, 0.92, 0.92, corridorList);
     // Band 2: mid mountain flanks (140..420 m)
-    runBand(7.4, 140, 420, 0.16, 1.0, 0, 0.96, 0.88, midList);
+    runBand(preset.fallbackSteps[1], 140, 420, 0.16, 1.10, 0, 0.96, 0.88, midList);
     // Band 3: outer scenic ridges (> 420 m)
-    runBand(12.0, 420, Infinity, 0.20, 0.88, 0, 1.05, 0.90, outerList);
+    runBand(preset.fallbackSteps[2], 420, Infinity, 0.20, 0.96, 0, 1.05, 0.90, outerList);
   }
 
   const downsample = <T>(arr: T[], max: number): T[] => {
